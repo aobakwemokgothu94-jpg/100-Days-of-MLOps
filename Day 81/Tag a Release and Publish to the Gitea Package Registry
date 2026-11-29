@@ -1,0 +1,198 @@
+# Day 81: Tag a Release and Publish to the Gitea Package Registry
+
+## Workflow Preview (`.gitea/workflows/release.yml`)
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: localhost:3000
+      IMAGE: gitea-admin/fraud-detector
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version from tag
+        id: version
+        run: echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Gitea container registry
+        run: |
+          echo "${{ secrets.REGISTRY_TOKEN }}" | \
+            docker login "$REGISTRY" -u gitea-admin --password-stdin
+
+      - name: Build image
+        run: |
+          docker build -t "$REGISTRY/$IMAGE:${{ steps.version.outputs.VERSION }}" .
+
+      - name: Push image to Gitea registry
+        run: |
+          docker push "$REGISTRY/$IMAGE:${{ steps.version.outputs.VERSION }}"
+
+      - name: Train model + emit metrics.json
+        run: |
+          pip install --break-system-packages numpy scikit-learn joblib
+          python3 -m src.train
+
+      - name: Attach metrics.json to the release
+        uses: akkuman/gitea-release-action@v1
+        with:
+          files: artifacts/metrics.json
+          token: ${{ secrets.REGISTRY_TOKEN }}
+Terminal Command & Output Previews
+1. Commit and Push Workflow to main
+Bash
+cd /root/code/fraud-detector
+git add .gitea/workflows/release.yml
+git commit -m "Build and push fraud-detector image in release workflow"
+git push origin main
+Plaintext
+[main f08ef46] Build and push fraud-detector image in release workflow
+ 1 file changed, 2 insertions(+), 10 deletions(-)
+Enumerating objects: 9, done.
+Counting objects: 100% (9/9), done.
+Delta compression using up to 16 threads
+Compressing objects: 100% (4/4), done.
+Writing objects: 100% (5/5), 530 bytes | 530.00 KiB/s, done.
+Total 5 (delta 2), reused 0 (delta 0), pack-reused 0
+remote: . Processing 1 references
+remote: Processed 1 references in total
+To http://localhost:3000/gitea-admin/fraud-detector.git
+   c5706bf..f08ef46  main -> main
+2. Tag v0.1.0 and Publish Release
+Bash
+git tag v0.1.0
+git push origin v0.1.0
+curl -s -u gitea-admin:gitea2026 -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"tag_name":"v0.1.0","target_commitish":"main","name":"v0.1.0","draft":false,"prerelease":false}' \
+  http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/releases | grep -o '"tag_name":"[^"]*"'
+Plaintext
+To http://localhost:3000/gitea-admin/fraud-detector.git
+ * [new tag]         v0.1.0 -> v0.1.0
+"tag_name":"v0.1.0"
+3. Verify Release Asset (metrics.json) and Container Package
+Bash
+curl -s -u gitea-admin:gitea2026 http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/releases/tags/v0.1.0 | grep -o '"tag_name":"[^"]*"\|"name":"[^"]*"'
+curl -s -u gitea-admin:gitea2026 "http://localhost:3000/api/v1/packages/gitea-admin?type=container" | grep -o '"name":"[^"]*"\|"version":"[^"]*"'
+Plaintext
+"tag_name":"v0.1.0"
+"name":"v0.1.0"
+"name":"metrics.json"
+"name":"fraud-detector"
+"version":"sha256:2cd0d3e14ffe15bc74e6e58a8fd04e3871578370c2da4da423d6b16526b68cec"
+"name":"fraud-detector"
+"version":"sha256:3a39825c42572c9839f79153b742924317f1df6870ab6cd8920d07576205fd02"
+"name":"fraud-detector"
+"version":"v0.1.0"
+
+---
+
+## Copy-Paste Command to Write `README.md`
+
+```bash
+cd /root/code/fraud-detector
+
+cat << 'EOF' > README.md
+# Day 81: Tag a Release and Publish to the Gitea Package Registry
+
+## Workflow Preview (`.gitea/workflows/release.yml`)
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: localhost:3000
+      IMAGE: gitea-admin/fraud-detector
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version from tag
+        id: version
+        run: echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Gitea container registry
+        run: |
+          echo "${{ secrets.REGISTRY_TOKEN }}" | \
+            docker login "$REGISTRY" -u gitea-admin --password-stdin
+
+      - name: Build image
+        run: |
+          docker build -t "$REGISTRY/$IMAGE:${{ steps.version.outputs.VERSION }}" .
+
+      - name: Push image to Gitea registry
+        run: |
+          docker push "$REGISTRY/$IMAGE:${{ steps.version.outputs.VERSION }}"
+
+      - name: Train model + emit metrics.json
+        run: |
+          pip install --break-system-packages numpy scikit-learn joblib
+          python3 -m src.train
+
+      - name: Attach metrics.json to the release
+        uses: akkuman/gitea-release-action@v1
+        with:
+          files: artifacts/metrics.json
+          token: ${{ secrets.REGISTRY_TOKEN }}
+Terminal Command & Output Previews
+1. Commit and Push Workflow to main
+Bash
+cd /root/code/fraud-detector
+git add .gitea/workflows/release.yml
+git commit -m "Build and push fraud-detector image in release workflow"
+git push origin main
+Plaintext
+[main f08ef46] Build and push fraud-detector image in release workflow
+ 1 file changed, 2 insertions(+), 10 deletions(-)
+Enumerating objects: 9, done.
+Counting objects: 100% (9/9), done.
+Delta compression using up to 16 threads
+Compressing objects: 100% (4/4), done.
+Writing objects: 100% (5/5), 530 bytes | 530.00 KiB/s, done.
+Total 5 (delta 2), reused 0 (delta 0), pack-reused 0
+remote: . Processing 1 references
+remote: Processed 1 references in total
+To http://localhost:3000/gitea-admin/fraud-detector.git
+   c5706bf..f08ef46  main -> main
+2. Tag v0.1.0 and Publish Release
+Bash
+git tag v0.1.0
+git push origin v0.1.0
+curl -s -u gitea-admin:gitea2026 -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"tag_name":"v0.1.0","target_commitish":"main","name":"v0.1.0","draft":false,"prerelease":false}' \
+  http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/releases | grep -o '"tag_name":"[^"]*"'
+Plaintext
+To http://localhost:3000/gitea-admin/fraud-detector.git
+ * [new tag]         v0.1.0 -> v0.1.0
+"tag_name":"v0.1.0"
+3. Verify Release Asset (metrics.json) and Container Package
+Bash
+curl -s -u gitea-admin:gitea2026 http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/releases/tags/v0.1.0 | grep -o '"tag_name":"[^"]*"\|"name":"[^"]*"'
+curl -s -u gitea-admin:gitea2026 "http://localhost:3000/api/v1/packages/gitea-admin?type=container" | grep -o '"name":"[^"]*"\|"version":"[^"]*"'
+Plaintext
+"tag_name":"v0.1.0"
+"name":"v0.1.0"
+"name":"metrics.json"
+"name":"fraud-detector"
+"version":"sha256:2cd0d3e14ffe15bc74e6e58a8fd04e3871578370c2da4da423d6b16526b68cec"
+"name":"fraud-detector"
+"version":"sha256:3a39825c42572c9839f79153b742924317f1df6870ab6cd8920d07576205fd02"
+"name":"fraud-detector"
+"version":"v0.1.0"
+EOF
