@@ -1,0 +1,132 @@
+Fraud Detector CI — Reusable Workflows Refactor
+Refactored the fraud-detector continuous integration (CI) pipeline in Gitea (http://localhost:3000/gitea-admin/fraud-detector) to eliminate duplicated inline job definitions in .gitea/workflows/main.yml. Converted the test and report jobs into reusable workflow_call invocations alongside lint, transforming a monolithic CI workflow into a modular, composable pipeline.
+
+Problem Statement
+Previously, .gitea/workflows/main.yml defined three inline jobs (lint, test, and report) with duplicated runs-on and steps logic that mirrored standalone workflow files already present in .gitea/workflows/. Any CI update required editing multiple files in sync, and mixing uses: with steps: in Actions/Gitea YAML is invalid.
+
+Workflow Architecture
+File	Role	Trigger	Responsibility
+.gitea/workflows/main.yml	Caller	pull_request, push	Orchestrates lint, test, and report via uses: with sequential needs: dependencies
+.gitea/workflows/lint.yml	Reusable Callee	workflow_call	Installs ruff and runs ruff check src tests
+.gitea/workflows/test.yml	Reusable Callee	workflow_call	Installs pytest and runtime packages (pandas, numpy, scikit-learn, joblib), then runs python3 -m pytest tests -v
+.gitea/workflows/report.yml	Reusable Callee	workflow_call	Trains the model (python3 -m src.train), plots the confusion matrix (python3 -m src.plot), and uploads artifacts/ as model-report
+Implementation & Workflow Scripts
+1. Caller Workflow (.gitea/workflows/main.yml)
+YAML
+name: Fraud Detector CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - add-reusable-workflows
+
+jobs:
+  lint:
+    uses: ./.gitea/workflows/lint.yml
+
+  test:
+    needs: lint
+    uses: ./.gitea/workflows/test.yml
+
+  report:
+    needs: test
+    uses: ./.gitea/workflows/report.yml
+2. Reusable Lint Callee (.gitea/workflows/lint.yml)
+YAML
+name: Lint (reusable)
+
+on:
+  workflow_call:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ruff
+        run: pip install --break-system-packages ruff
+      - name: Run ruff
+        run: ruff check src tests
+3. Reusable Test Callee (.gitea/workflows/test.yml)
+YAML
+name: Test (reusable)
+
+on:
+  workflow_call:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pytest + runtime deps
+        run: pip install --break-system-packages pytest pandas numpy scikit-learn joblib
+      - name: Run pytest
+        run: python3 -m pytest tests -v
+4. Reusable Report Callee (.gitea/workflows/report.yml)
+YAML
+name: Report (reusable)
+
+on:
+  workflow_call:
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install report deps
+        run: pip install --break-system-packages numpy scikit-learn joblib matplotlib
+      - name: Train
+        run: python3 -m src.train
+      - name: Plot confusion matrix
+        run: python3 -m src.plot
+      - name: Upload report
+        uses: actions/upload-artifact@v3
+        with:
+          name: model-report
+          path: artifacts/
+Execution & Verification Commands
+Repository & Trigger Verification
+Bash
+cd /root/code/fraud-detector
+git status
+git branch --show-current
+grep -n -C 2 "workflow_call" .gitea/workflows/lint.yml .gitea/workflows/test.yml .gitea/workflows/report.yml
+YAML & Schema Validation
+Bash
+grep -nE "^\s*(runs-on|steps):" .gitea/workflows/main.yml || echo "Clean: no inline runs-on or steps in main.yml"
+python3 -c "import yaml; yaml.safe_load(open('.gitea/workflows/main.yml')); print('YAML valid')"
+Git Commit & Push to Pull Request #1
+Bash
+git add .gitea/workflows/main.yml
+git commit -m "Refactor test and report jobs in main.yml to reusable workflows"
+git push origin add-reusable-workflows
+Execution Output Log
+Plaintext
+Clean: no inline runs-on or steps in main.yml
+YAML valid
+[add-reusable-workflows fa9ad49] Refactor test and report jobs in main.yml to reusable workflows
+ 1 file changed, 8 insertions(+), 29 deletions(-)
+Enumerating objects: 9, done.
+Counting objects: 100% (9/9), done.
+Delta compression using up to 16 threads
+Compressing objects: 100% (4/4), done.
+Writing objects: 100% (5/5), 574 bytes | 574.00 KiB/s, done.
+Total 5 (delta 2), reused 0 (delta 0), pack-reused 0
+remote: 
+remote: Visit the existing pull request:
+remote:   http://localhost:3000/gitea-admin/fraud-detector/pulls/1
+remote: 
+remote: . Processing 1 references
+remote: Processed 1 references in total
+To http://localhost:3000/gitea-admin/fraud-detector.git
+   e0e2d2b..fa9ad49  add-reusable-workflows -> add-reusable-workflows
+Key Takeaways & Troubleshooting
+Strict uses: Isolation: In Gitea Actions and GitHub Actions, a caller job invoking a reusable workflow (uses: ./.gitea/workflows/<name>.yml) cannot declare runs-on: or steps: at the job level.
+
+Nested workflow_call Expansion: Pushing commit fa9ad49 to add-reusable-workflows triggered Pull Request #1 (http://localhost:3000/gitea-admin/fraud-detector/pulls/1) to expand main.yml into three nested workflow_call runs (lint, test, and report) and reach a success combined commit status.
+
+Future Extensibility: Separating lint.yml, test.yml, and report.yml as canonical reusable workflows allows future pipelines (such as a release.yml workflow for tagged pushes) to reuse test.yml directly without duplicating CI logic.
