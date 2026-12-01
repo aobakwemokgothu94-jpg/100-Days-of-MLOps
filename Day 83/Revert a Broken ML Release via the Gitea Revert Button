@@ -1,0 +1,94 @@
+# Day 83: Revert a Broken ML Release via the Gitea Revert Button
+
+## Overview
+
+In this lab, an experimental commit (`feat(train): speculative hashing scaffold` on branch `break-train`, merged via **PR #1** into `main` at commit `2d2421db7f`) introduced failing lint and test checks in `src/train.py`.
+
+Rather than rewriting history or reverting directly on `main` via `git push --force`, the rollback was executed through a **separate revert branch and Pull Request** (`revert-speculative-hashing` -> `main`) with a title starting with `Revert`, preserving audit traceability and running full CI validation before merging into `main`.
+
+## Environment & Repository Details
+
+* **Repository:** `gitea-admin/fraud-detector`
+* **Local Path:** `/root/code/fraud-detector`
+* **Gitea Endpoint:** `http://localhost:3000`
+* **Broken PR:** `#1` (`Add speculative hashing scaffold`, merged from `break-train` into `main`)
+* **Broken Merge Commit:** `2d2421db7f`
+* **Revert Branch:** `revert-speculative-hashing`
+* **Revert Commit (`revert-speculative-hashing`):** `d3ac8b0e95fcae36393628a1fc096d9a6c207c17`
+* **Merged Revert PR:** `#2` (`Revert "Add speculative hashing scaffold"`)
+* **Final `main` HEAD Commit:** `2c01a99fe4b5def752e7fc36cd3e2a9c8426c860`
+
+## Step-by-Step Execution Commands
+
+### 1. Reset `main` to `origin/main` and Create a Clean Revert Branch
+
+```bash
+cd /root/code/fraud-detector
+git checkout main
+git reset --hard origin/main
+git branch -D revert-speculative-hashing 2>/dev/null || true
+git push origin --delete revert-speculative-hashing 2>/dev/null || true
+git checkout -b revert-speculative-hashing
+git revert -m 1 2d2421db7f --no-edit
+git push -u origin revert-speculative-hashing
+2. Create and Merge the Revert Pull Request, Then Pull & Verify mainBashcd /root/code/fraud-detector
+PR_NUM=$(curl -s -u gitea-admin:gitea2026 -X POST "http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/pulls" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Revert \"Add speculative hashing scaffold\"","head":"revert-speculative-hashing","base":"main"}' | jq -r '.number')
+echo "Created PR #$PR_NUM"
+
+curl -s -u gitea-admin:gitea2026 -X POST "http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/pulls/$PR_NUM/merge" \
+  -H "Content-Type: application/json" \
+  -d '{"Do":"merge"}'
+
+git checkout main && git pull origin main && git log -n 1 --format="%H %s"
+3. Poll Combined CI Status on main HEADBashSHA=$(git rev-parse HEAD)
+for i in $(seq 1 30); do
+  STATUS=$(curl -s -u gitea-admin:gitea2026 "http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/commits/$SHA/status" | jq -r '.state')
+  echo "Attempt $i ($SHA): $STATUS"
+  [ "$STATUS" = "success" ] && break
+  sleep 3
+done
+Terminal Execution PreviewsCreating & Pushing the Revert Branch (d3ac8b0)Plaintextroot@controlplane fraud-detector on main via v3.12.3 ->  git branch -D revert-speculative-hashing 2>/dev/null || true
+git push origin --delete revert-speculative-hashing 2>/dev/null || true
+git checkout -b revert-speculative-hashing
+git revert -m 1 2d2421db7f --no-edit
+git push -u origin revert-speculative-hashing
+Deleted branch revert-speculative-hashing (was b62e2bd).
+Switched to a new branch 'revert-speculative-hashing'
+[revert-speculative-hashing d3ac8b0] Revert "Merge PR: speculative hashing scaffold"
+ Date: Tue Dec 1 01:14:28 2026 -0500
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+Enumerating objects: 7, done.
+Counting objects: 100% (7/7), done.
+Delta compression using up to 16 threads
+Compressing objects: 100% (2/2), done.
+Writing objects: 100% (4/4), 470 bytes | 470.00 KiB/s, done.
+Total 4 (delta 2), reused 3 (delta 2), pack-reused 0
+remote:
+remote: Create a new pull request for 'revert-speculative-hashing':
+remote:   http://localhost:3000/gitea-admin/fraud-detector/compare/main...revert-speculative-hashing
+remote:
+remote: . Processing 1 references
+remote: Processed 1 references in total
+To http://localhost:3000/gitea-admin/fraud-detector.git
+ * [new branch]      revert-speculative-hashing -> revert-speculative-hashing
+branch 'revert-speculative-hashing' set up to track 'origin/revert-speculative-hashing'.
+Merging PR #2, Pulling main, and Verifying CI (success)PlaintextSwitched to branch 'main'
+Your branch is up to date with 'origin/main'.
+remote: Enumerating objects: 1, done.
+remote: Counting objects: 1, done.
+remote: Total 1 (delta 0), reused 0 (delta 0), pack-reused 0
+Unpacking objects: 100% (1/1), 265 bytes | 265.00 KiB/s, done.
+From http://localhost:3000/gitea-admin/fraud-detector
+ * branch            main       -> FETCH_HEAD
+   2d2421d..2c01a99  main       -> origin/main
+Updating 2d2421d..2c01a99
+Fast-forward
+ src/train.py | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+2c01a99fe4b5def752e7fc36cd3e2a9c8426c860 Merge pull request '
+Revert "Add speculative hashing scaffold"' (#2) from revert-s
+peculative-hashing into main
+Attempt 1 (2c01a99fe4b5def752e7fc36cd3e2a9c8426c860): success
+Verification ChecklistPR #1 (Add speculative hashing scaffold): Remains merged; not reopened.Separate Revert PR (#2): Title starts with Revert and is merged into main.main HEAD Commit Message: Contains Revert (2c01a99fe4b5def752e7fc36cd3e2a9c8426c860).main HEAD Combined CI Status: Reports success.TroubleshootingIssue ObservedRoot CauseResolutionfatal: a branch named 'revert-speculative-hashing' already existsA prior local branch with the same name was already present.Reset main to origin/main and run git branch -D revert-speculative-hashing before git checkout -b.Duplicate PR (#3) created when re-running the PR creation commandThe POST .../pulls command was executed twice against the same branch.Close the duplicate PR (PATCH .../pulls/3 with {"state":"closed"}) while keeping PR #2 merged.SHA=$(git rev-parse HEAD) checked d3ac8b0 instead of 2c01a99Commands were run while checked out on revert-speculative-hashing rather than main.Run git checkout main && git pull origin main first so HEAD points to the merged main commit.
