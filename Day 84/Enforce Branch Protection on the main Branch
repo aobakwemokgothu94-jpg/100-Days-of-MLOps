@@ -1,0 +1,163 @@
+# Production Governance: Gitea CI Pipeline & Branch Protection (`fraud-detector`)
+
+## Overview
+To remediate a production incident where an administrator force-merged a failing pull request onto `main`, this lab implements automated test execution and strict repository governance for **xFusionCorp Industries'** `fraud-detector` ML repository hosted on Gitea (`http://localhost:3000/gitea-admin/fraud-detector`).
+
+### Objectives Completed
+1. **Continuous Integration (`lint` + `test`):** Extended `.gitea/workflows/ci.yml` to install runtime/test dependencies and execute the `pytest` suite alongside `ruff` linting on every push and pull request targeting `main`.
+2. **Status Check Registration:** Ran the updated workflow on `main` to register both `"CI / lint (push)"` and `"CI / test (push)"` commit status contexts in Gitea.
+3. **Branch Protection Governance:** Configured branch protection on `main` via the Gitea REST API to block direct pushes, require at least `1` approving review, and enforce passing `lint` and `test` status checks prior to merging.
+
+---
+
+## Repository & Environment Details
+* **Gitea URL:** `http://localhost:3000/gitea-admin/fraud-detector`
+* **Local Clone Path:** `/root/code/fraud-detector`
+* **Protected Branch:** `main`
+* **Admin Account:** `gitea-admin`
+
+---
+
+## 1. CI Workflow Configuration (`.gitea/workflows/ci.yml`)
+
+```yaml
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ruff
+        run: pip install --break-system-packages ruff
+      - name: Run ruff
+        run: ruff check src tests
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: pip install --break-system-packages pytest pandas numpy scikit-learn joblib
+      - name: Run pytest
+        run: python3 -m pytest tests -v
+2. Implementation & Execution Commands
+Step 1: Update Workflow & Push to main
+Bash
+cd /root/code/fraud-detector
+
+cat << 'EOF' > .gitea/workflows/ci.yml
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ruff
+        run: pip install --break-system-packages ruff
+      - name: Run ruff
+        run: ruff check src tests
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: pip install --break-system-packages pytest pandas numpy scikit-learn joblib
+      - name: Run pytest
+        run: python3 -m pytest tests -v
+EOF
+
+git add .gitea/workflows/ci.yml
+git commit -m "Add test job to CI workflow"
+git push origin main
+Step 2: Verify Commit Status Contexts
+Bash
+SHA=$(git rev-parse HEAD)
+curl -s -u gitea-admin:gitea2026 \
+  "http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/commits/${SHA}/statuses" | jq '.[].context'
+Step 3: Enforce Branch Protection on main
+Bash
+curl -s -X POST -u gitea-admin:gitea2026 \
+  -H "Content-Type: application/json" \
+  "http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/branch_protections" \
+  -d '{
+    "branch_name": "main",
+    "enable_push": false,
+    "enable_status_check": true,
+    "status_check_contexts": ["CI / lint (push)", "CI / test (push)"],
+    "required_approvals": 1
+  }' | python3 -m json.tool
+3. Terminal & API Verification Previews
+Git Push & Commit Status Contexts Preview
+Plaintext
+root@controlplane fraud-detector on  main via 🐍 v3.12.3 ➜ git push origin main
+[main 115de93] Add test job to CI workflow
+ 1 file changed, 8 insertions(+), 10 deletions(-)
+Enumerating objects: 9, done.
+Counting objects: 100% (9/9), done.
+Delta compression using up to 16 threads
+Compressing objects: 100% (3/3), done.
+Writing objects: 100% (5/5), 473 bytes | 473.00 KiB/s, done.
+Total 5 (delta 2), reused 0 (delta 0), pack-reused 0
+remote: . Processing 1 references
+remote: Processed 1 references in total
+To http://localhost:3000/gitea-admin/fraud-detector.git
+   dac26f4..115de93  main -> main
+
+root@controlplane fraud-detector on  main via 🐍 v3.12.3 ➜ SHA=$(git rev-parse HEAD) && curl -s -u gitea-admin:gitea2026 "http://localhost:3000/api/v1/repos/gitea-admin/fraud-detector/commits/${SHA}/statuses" | jq '.[].context'
+"CI / test (push)"
+"CI / lint (push)"
+Gitea Branch Protection API Preview (GET /api/v1/repos/gitea-admin/fraud-detector/branch_protections)
+JSON
+[
+    {
+        "branch_name": "main",
+        "rule_name": "main",
+        "enable_push": false,
+        "enable_push_whitelist": false,
+        "push_whitelist_usernames": [],
+        "push_whitelist_teams": [],
+        "push_whitelist_deploy_keys": false,
+        "enable_merge_whitelist": false,
+        "merge_whitelist_usernames": [],
+        "merge_whitelist_teams": [],
+        "enable_status_check": true,
+        "status_check_contexts": [
+            "CI / lint (push)",
+            "CI / test (push)"
+        ],
+        "required_approvals": 1,
+        "enable_approvals_whitelist": false,
+        "approvals_whitelist_username": [],
+        "approvals_whitelist_teams": [],
+        "block_on_rejected_reviews": false,
+        "block_on_official_review_requests": false,
+        "block_on_outdated_branch": false,
+        "dismiss_stale_approvals": false,
+        "ignore_stale_approvals": false,
+        "require_signed_commits": false,
+        "protected_file_patterns": "",
+        "unprotected_file_patterns": "",
+        "created_at": "2026-12-02T00:51:00-05:00",
+        "updated_at": "2026-12-02T00:51:00-05:00"
+    }
+]
+4. Troubleshooting & Lessons Learned
+Issue	Root Cause	Resolution
+fatal: not a git repository in /root/code	/root/code is the workspace root; the repository resides in /root/code/fraud-detector.	Change directory into /root/code/fraud-detector before running Git commands.
+Push rejected after early branch protection	Enabling branch protection (enable_push: false) before pushing ci.yml blocks direct pushes to main and prevents the test status check from registering.	Delete the rule (DELETE .../branch_protections/main), push ci.yml to main, wait for Gitea Actions to emit "CI / test (push)", then re-create the protection rule.
+Status check context mismatch	Gitea Actions prefixes job contexts with the workflow name and event type (CI / lint (push), CI / test (push)) rather than bare job IDs (lint, test).	Query /commits/${SHA}/statuses after the CI run and pass the exact context strings into status_check_contexts.
