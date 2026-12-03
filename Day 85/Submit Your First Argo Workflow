@@ -1,0 +1,177 @@
+Argo Workflows v4.0.4 — Single-Step ML Training Pipeline
+Overview
+This repository contains the complete implementation, helper scripts, workflow manifest, and execution verification logs for deploying and running a foundational Argo Workflow (v4.0.4) inside a Kubernetes cluster for xFusionCorp Industries.
+
+The objective of this lab is to validate the Argo control plane (workflow-controller), API/Web server (argo-server), and port-forwarded UI (http://localhost:5000/) in the argo namespace, author a single-step Workflow manifest (argoproj.io/v1alpha1) with spec.entrypoint and a container template, and verify its lifecycle progression from Pending → Running → Succeeded.
+
+Architecture & Workflow Lifecycle
+Argo Control Plane & Server (argo Namespace):
+
+workflow-controller: Watches Workflow custom resources and orchestrates pod execution on Kubernetes.
+
+argo-server: Exposes the Argo REST API and Web UI on port 5000 (configured with no authentication for quick-start lab environments).
+
+Workflow Specification (ml-training-workflow.yaml):
+
+Uses metadata.generateName: ml-training- so Kubernetes dynamically generates a unique workflow name (e.g., ml-training-5scsh) upon creation.
+
+Declares spec.entrypoint: train-model, routing execution to the train-model container template under spec.templates.
+
+Executes a simulated ML training step inside an alpine:latest container (sh -c).
+
+Execution Lifecycle:
+
+Once submitted, Kubernetes schedules the workflow pod, runs the container command, and updates status.phase to Succeeded.
+
+Project Structure
+Plaintext
+code/
+├── README.md                   # Complete project documentation and execution previews
+├── ml-training-workflow.yaml   # Argo Workflow v1alpha1 manifest
+├── check-argo-env.sh           # Pre-flight script checking deployments and port 5000 HTTP status
+├── create-workflow-yaml.sh     # Script to generate ml-training-workflow.yaml
+└── verify-workflow.sh          # Post-execution verification script for status and container logs
+Source Files
+1. ml-training-workflow.yaml
+YAML
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: ml-training-
+  namespace: argo
+spec:
+  entrypoint: train-model
+  templates:
+    - name: train-model
+      container:
+        image: alpine:latest
+        command: ["sh", "-c"]
+        args: ["echo 'Starting ML model training...' && sleep 2 && echo 'Training completed successfully.'"]
+2. check-argo-env.sh
+Bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "=== Checking Deployments in namespace 'argo' ==="
+kubectl get deployments -n argo
+
+echo ""
+echo "=== Verifying Argo UI availability on localhost:5000 ==="
+HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/)
+echo "HTTP Status: ${HTTP_STATUS}"
+3. create-workflow-yaml.sh
+Bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+cat << 'YAML' > ml-training-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: ml-training-
+  namespace: argo
+spec:
+  entrypoint: train-model
+  templates:
+    - name: train-model
+      container:
+        image: alpine:latest
+        command: ["sh", "-c"]
+        args: ["echo 'Starting ML model training...' && sleep 2 && echo 'Training completed successfully.'"]
+YAML
+
+echo "Generated ml-training-workflow.yaml:"
+cat ml-training-workflow.yaml
+4. verify-workflow.sh
+Bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "=== Listing Workflows in namespace 'argo' ==="
+kubectl get workflows -n argo
+
+LATEST_WF=$(kubectl get workflows -n argo --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}')
+
+if [ -z "$LATEST_WF" ]; then
+  echo "No workflows found in namespace 'argo'."
+  exit 1
+fi
+
+echo ""
+echo "=== Status of latest workflow ($LATEST_WF) ==="
+kubectl get workflow "$LATEST_WF" -n argo -o jsonpath='{.status.phase}{"\n"}'
+
+echo ""
+echo "=== Container Logs ==="
+kubectl logs -n argo -l workflows.argoproj.io/workflow="$LATEST_WF" -c main
+Step-by-Step Execution Guide
+Grant Execute Permissions & Run Pre-Flight Health Checks:
+
+Bash
+chmod +x check-argo-env.sh create-workflow-yaml.sh verify-workflow.sh
+./check-argo-env.sh
+Generate the Workflow Manifest:
+
+Bash
+./create-workflow-yaml.sh
+Submit the Workflow:
+
+Option A — Argo Web UI (http://localhost:5000/):
+Open the Argo UI, select the argo namespace, click + Submit New Workflow → Edit using full workflow options, paste ml-training-workflow.yaml, and click + Create.
+
+Option B — Kubernetes CLI:
+
+Bash
+kubectl create -f ml-training-workflow.yaml
+Verify Execution Status & Logs:
+
+Bash
+./verify-workflow.sh
+Execution Previews
+1. Pre-Flight Environment Verification (./check-argo-env.sh)
+Plaintext
+=== Checking Deployments in namespace 'argo' ===
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+argo-server           1/1     1            1           4m39s
+workflow-controller   1/1     1            1           4m39s
+
+=== Verifying Argo UI availability on localhost:5000 ===
+HTTP Status: 200
+2. Workflow Submission & Verification (./verify-workflow.sh)
+Plaintext
+=== Listing Workflows in namespace 'argo' ===
+NAME                STATUS      AGE   MESSAGE
+ml-training-5scsh   Succeeded   42s
+
+=== Status of latest workflow (ml-training-5scsh) ===
+Succeeded
+
+=== Container Logs ===
+Starting ML model training...
+Training completed successfully.
+3. Argo Web UI Dashboard Preview (http://localhost:5000/)
+Plaintext
+Summary:
+  Running workflows: 0
+  Pending:           0
+  Succeeded:         1
+  Failed:            0
+  Error:             0
+
+Namespace: argo
+
+NAME                NAMESPACE   STARTED   FINISHED   DURATION   PROGRESS   MESSAGE   ARCHIVED
+ml-training-5scsh   argo        42s ago   22s ago    20s        1/1        -         false
+Troubleshooting Log
+Issue Encountered	Root Cause	Resolution
+No resources found in argo namespace and jsonpath array index out of bounds when running ./verify-workflow.sh	create-workflow-yaml.sh wrote ml-training-workflow.yaml to disk, but the resource had not yet been submitted to the Kubernetes API server.	Submitted the manifest using kubectl create -f ml-training-workflow.yaml (and verified via the Argo Web UI), then re-ran ./verify-workflow.sh.
+Workflow stuck in Pending	Initial image pull delay for alpine:latest or pod scheduling wait.	Monitored pod status with kubectl get pods -n argo -w until container state transitioned to Completed (20s total duration).
+Argo UI unreachable on localhost:5000	Port-forward session to argo-server interrupted.	Checked deployment readiness (kubectl get deployments -n argo) and verified port-forwarding to port 5000.
+End-State Checklist
+GET http://localhost:5000/ returns HTTP 200 (Argo UI reachable).
+
+workflow-controller and argo-server Deployments in namespace argo are 1/1 Available.
+
+Workflow ml-training-5scsh exists in namespace argo with spec.entrypoint: train-model and a container template executing command/args.
+
+Workflow ml-training-5scsh reached terminal phase status.phase == Succeeded.
