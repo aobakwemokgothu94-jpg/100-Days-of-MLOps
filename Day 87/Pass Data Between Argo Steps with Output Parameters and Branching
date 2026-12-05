@@ -1,0 +1,146 @@
+# Argo Workflows CI/CT Quality Gate (`train-and-maybe-register`)
+
+## Overview
+This project implements a reusable **Continuous Integration / Continuous Training (CI/CT)** quality gate using an Argo `WorkflowTemplate` (`train-and-maybe-register`) in the `argo` namespace. Every pipeline run trains and evaluates a model, emits the evaluation score as an output parameter, and conditionally promotes the model to the registry only when `score >= min_score`.
+
+Using a parameterized `when:` gate allows a single workflow template to enforce environment-specific promotion thresholds (e.g., `0.5` for dev, `0.75` for staging, `0.99` for prod) without duplicating or modifying pipeline definitions.
+
+---
+
+## Architecture & Pipeline Flow
+
+```
+[ train ] ──► [ evaluate ] ──(outputs.parameters.score: 0.75)──► [ when: score >= min_score ]
+                                                                     ├── True  (<= 0.75) ──► [ register ] (Succeeded)
+                                                                     └── False (>  0.75) ──► [ register ] (Skipped)
+```
+
+---
+
+## Implementation (`/root/code/argo/train-and-maybe-register.yaml`)
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: train-and-maybe-register
+  namespace: argo
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+      - name: min_score
+        value: "0.80"
+  templates:
+    - name: main
+      steps:
+        - - name: train
+            template: train
+        - - name: evaluate
+            template: evaluate
+        - - name: register
+            template: register
+            when: "{{steps.evaluate.outputs.parameters.score}} >= {{workflow.parameters.min_score}}"
+    - name: train
+      container:
+        image: alpine:3.19
+        command: [sh, -c]
+        args: ["echo '[train] fitting model' && sleep 2"]
+    - name: evaluate
+      script:
+        image: alpine:3.19
+        command: [sh]
+        source: |
+          # Deterministic score -- MLOps-not-ML. Teaching point is the
+          # parameter plumbing, not the score itself.
+          echo "0.75" > /tmp/score.txt
+          echo "[evaluate] score=0.75"
+      outputs:
+        parameters:
+          - name: score
+            valueFrom:
+              path: /tmp/score.txt
+    - name: register
+      container:
+        image: alpine:3.19
+        command: [sh, -c]
+        args: ["echo '[register] promoting model to registry'"]
+```
+
+### Key Changes Completed
+1. **Output Parameter Publishing (`evaluate` template):** Added `outputs.parameters` with `valueFrom.path: /tmp/score.txt` to expose the evaluation metric (`0.75`) to downstream steps.
+2. **Conditional Promotion Gate (`register` step):** Added `when: "{{steps.evaluate.outputs.parameters.score}} >= {{workflow.parameters.min_score}}"` so model registration only executes when the threshold is met.
+
+---
+
+## Deployment & Execution Previews
+
+### 1. Apply the WorkflowTemplate
+```bash
+kubectl apply -f /root/code/argo/train-and-maybe-register.yaml
+```
+**Output:**
+```text
+workflowtemplate.argoproj.io/train-and-maybe-register created
+```
+
+### 2. Run 1 — Threshold Above Score (`min_score=0.99` → `register` Skipped)
+```bash
+argo submit --from workflowtemplate/train-and-maybe-register -n argo -p min_score="0.99" --watch
+```
+**Terminal Preview:**
+```text
+Name:                train-and-maybe-register-hk28h
+Namespace:           argo
+ServiceAccount:      unset
+Status:              Succeeded
+Conditions:          
+ PodRunning          False
+ Completed           True
+Duration:            40 seconds
+Progress:            2/2
+Parameters:          
+  min_score:         0.99
+
+STEP                               TEMPLATE  PODNAME                                            DURATION  MESSAGE
+ ✔ train-and-maybe-register-hk28h  main                                                                      
+ ├───✔ train                       train     train-and-maybe-register-hk28h-train-...           6s          
+ ├───✔ evaluate                    evaluate  train-and-maybe-register-hk28h-evaluate-...        5s          
+ └───○ register                    register                                                     0s        when '0.75 >= 0.99' evaluated false
+```
+
+### 3. Run 2 — Threshold Below Score (`min_score=0.5` → `register` Succeeded)
+```bash
+argo submit --from workflowtemplate/train-and-maybe-register -n argo -p min_score="0.5" --watch
+```
+**Terminal Preview:**
+```text
+Name:                train-and-maybe-register-gmx2f
+Namespace:           argo
+ServiceAccount:      unset
+Status:              Succeeded
+Conditions:          
+ PodRunning          False
+ Completed           True
+Duration:            30 seconds
+Progress:            3/3
+Parameters:          
+  min_score:         0.5
+
+STEP                               TEMPLATE  PODNAME                                            DURATION  MESSAGE
+ ✔ train-and-maybe-register-gmx2f  main                                                                      
+ ├───✔ train                       train     train-and-maybe-register-gmx2f-train-2018260699     6s          
+ ├───✔ evaluate                    evaluate  train-and-maybe-register-gmx2f-evaluate-3914358847  5s          
+ └───✔ register                    register  train-and-maybe-register-gmx2f-register-453937096   5s          
+```
+
+### 4. Cluster Workflow Verification
+```bash
+kubectl get wf -n argo
+```
+**Terminal Preview:**
+```text
+NAME                             STATUS      AGE   MESSAGE
+train-and-maybe-register-gmx2f   Succeeded   41s   
+train-and-maybe-register-hk28h   Succeeded   81s   
+```
