@@ -1,0 +1,107 @@
+Fraud Detection Pipeline (fraud-pipeline) — Prefect 3.x OrchestrationDocumentation, architecture preview, and runbook for the xFusionCorp Industries ML platform pilot running Prefect 3.x alongside Argo Workflows.1. Overview & Pipeline PreviewThe fraud-pipeline deployment orchestrates a three-stage machine learning workflow (prep → train → evaluate) served via Prefect's .serve() worker loop on port 5000.Execution Graph Preview (3-Node DAG)Plaintext┌───────────────────┐      ┌───────────────────┐      ┌───────────────────┐
+│       prep        │ ───▶ │       train       │ ───▶ │     evaluate      │
+│  @task(name=...)  │      │  @task(name=...)  │      │  @task(name=...)  │
+│  State: Completed │      │  State: Completed │      │  State: Completed │
+└───────────────────┘      └───────────────────┘      └───────────────────┘
+  Output: 100 rows           Output: "model-v1"         Output: 0.75
+  (/tmp/train.csv)
+Flow & Deployment SummaryAttributeValueFlow Namefraud-pipelineDeploymentfraud-pipeline/fraud-pipelineTags["lab"]Source Path/root/code/prefect/fraud_pipeline.pyPrefect UI / APIhttp://localhost:5000Serve Log/var/log/prefect-serve.log2. Root Cause & Fix PreviewWhat Was WrongIn Prefect 3.x, the Flow Run DAG is built strictly from task-run records emitted by the orchestrator. Originally, prep and train were decorated with @task, while evaluate was a plain Python function:evaluate() still executed in Python and returned 0.75.Because it lacked @task, Prefect emitted no task-run record for it, causing the UI graph to display only 2 nodes (prep → train).Code Diff Preview (/root/code/prefect/fraud_pipeline.py)Diff  @task(name="train")
+  def train(data: dict) -> str:
+      print(f"[train] fitting model on {data['rows']} rows from {data['path']}")
+      return "model-v1"
+
+
++ @task(name="evaluate")
+  def evaluate(model: str) -> float:
+      print(f"[evaluate] scoring model {model}")
+      return 0.75
+3. Repository Structure & Complete SourcePlaintext/root/code/prefect/
+├── fraud_pipeline.py    # Prefect flow & @task definitions + .serve() entrypoint
+├── Makefile             # Wraps redeployment target (`make redeploy`)
+└── redeploy.sh          # Restarts the background serve process & logs to /var/log/prefect-serve.log
+Complete /root/code/prefect/fraud_pipeline.pyPython"""Prefect 3.x flow for the fraud-detection pipeline.
+
+Structure: prep -> train -> evaluate. Each step is a `@task`-decorated
+function -- or should be. Inspect the evaluate node on the Prefect UI's
+Flow Run graph to see whether it is being tracked.
+"""
+from __future__ import annotations
+
+from prefect import flow, task
+
+
+@task(name="prep")
+def prep() -> dict:
+    print("[prep] preparing training data")
+    return {"rows": 100, "path": "/tmp/train.csv"}
+
+
+@task(name="train")
+def train(data: dict) -> str:
+    print(f"[train] fitting model on {data['rows']} rows from {data['path']}")
+    return "model-v1"
+
+
+@task(name="evaluate")
+def evaluate(model: str) -> float:
+    print(f"[evaluate] scoring model {model}")
+    return 0.75
+
+
+@flow(name="fraud-pipeline")
+def fraud_pipeline() -> float:
+    data = prep()
+    model = train(data)
+    score = evaluate(model)
+    print(f"[flow] final score={score}")
+    return score
+
+
+if __name__ == "__main__":
+    # `.serve()` registers a deployment named `fraud-pipeline` and
+    # blocks as a worker loop, picking up Quick Run triggers from the
+    # Prefect UI.
+    fraud_pipeline.serve(name="fraud-pipeline", tags=["lab"])
+4. Redeployment & RunbookStep 1: Redeploy the Updated FlowThe Makefile in /root/code/prefect triggers redeploy.sh to stop the old worker loop, start a fresh .serve() process with the updated code, and write output to /var/log/prefect-serve.log:Bashcd /root/code/prefect && make redeploy
+tail -n 30 /var/log/prefect-serve.log
+Step 2: Trigger a Quick Run in Prefect UIOpen the Prefect UI (http://localhost:5000).Navigate to Deployments → fraud-pipeline.Click Run → Quick Run.Open the generated Flow Run and confirm all three nodes (prep → train → evaluate) reach Completed.UI Flow Run PreviewPlaintextDeployment: fraud-pipeline
+Flow Run:   fraud-pipeline / miniature-ant
+Tags:       lab
+State:      Completed
+Duration:   1s
+Task Runs:  3 Task runs (prep, train, evaluate)
+5. API VerificationCheck Deployment EndpointBashcurl -s http://localhost:5000/api/deployments/name/fraud-pipeline/fraud-pipeline
+Verify Completed Flow Run & 3 Task RunsBashpython3 - <<'EOF'
+import urllib.request, json
+
+base = "http://localhost:5000/api"
+dep = json.loads(urllib.request.urlopen(f"{base}/deployments/name/fraud-pipeline/fraud-pipeline").read())
+req = urllib.request.Request(
+    f"{base}/flow_runs/filter",
+    data=json.dumps({"deployments": {"id": {"any_": [dep["id"]]}}}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+for fr in json.loads(urllib.request.urlopen(req).read()):
+    state = (fr.get("state") or {}).get("name")
+    if state == "Completed":
+        t_req = urllib.request.Request(
+            f"{base}/task_runs/filter",
+            data=json.dumps({"flow_runs": {"id": {"any_": [fr["id"]]}}}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        tasks = [t["name"] for t in json.loads(urllib.request.urlopen(t_req).read())]
+        print(f"FlowRun {fr['name']} ({state}) -> tasks: {tasks}")
+EOF
+Sample Verified OutputPlaintextFlowRun miniature-ant (Completed) -> tasks: ['evaluate-26d', 'train-b12', 'prep-3bd']
+6. Write Directly to /root/code/prefect/README.md (Optional)If you want to save this README directly inside /root/code/prefect/README.md in your lab terminal:Bashcat <<'EOF' > /root/code/prefect/README.md
+# Fraud Detection Pipeline (`fraud-pipeline`) — Prefect 3.x
+
+## Overview
+Three-stage ML pipeline (`prep` -> `train` -> `evaluate`) orchestrated with Prefect 3.x and served on port `5000`.
+
+### DAG Preview
+```text
+[prep] ---> [train] ---> [evaluate]
+Root Cause & FixPrefect builds the Flow Run DAG from @task-decorated functions. evaluate() was previously an undecorated Python function, so it executed without emitting a task-run record. Adding @task(name="evaluate") registers it in the orchestrator's run graph.Redeploy & VerifyRestart serve loop:Bashcd /root/code/prefect && make redeploy
+tail -n 30 /var/log/prefect-serve.log
+Trigger a Quick Run from Deployments -> fraud-pipeline in the Prefect UI (port 5000).Confirm the Flow Run completes with 3 task runs (prep, train, evaluate).EOF
