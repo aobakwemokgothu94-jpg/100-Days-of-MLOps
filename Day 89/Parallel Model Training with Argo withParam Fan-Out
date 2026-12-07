@@ -1,0 +1,248 @@
+Markdown
+# Parallel Model Training with Argo Workflows (`withParam` Fan-Out & Fan-In)
+
+## Overview
+This project implements a parallel model training pipeline for **xFusionCorp Industries** using an Argo `WorkflowTemplate` (`train-parallel-variants`) in the `argo` namespace. 
+
+It demonstrates Argo's **fan-out / fan-in** pattern:
+1. **Fan-Out (`withParam`):** Dynamically spawns one parallel `train-variant` Pod per item in the JSON parameter list `estimators_list`.
+2. **Isolation & Failure Handling:** Each branch validates that `n_estimators` is a positive integer. If an invalid input is passed, that specific branch fails (`exit 1`) without halting sibling branches, while preventing the downstream reducer from executing.
+3. **Fan-In (`pick-best`):** Runs sequentially as a second step group only after all parallel `train-variant` branches succeed.
+
+---
+
+## Architecture & Execution Flow
+
+1. **`main` (Entrypoint Steps Template):**
+   * **Step 1 (`train`):** Uses `withParam: "{{workflow.parameters.estimators_list}}"` to fan out across each array element and passes `"{{item}}"` as `n_estimators` to `train-variant`.
+   * **Step 2 (`pick-best`):** Runs as a sequential second step group (`- - name: pick-best`) once every parallel `train` branch succeeds.
+2. **`train-variant` (Worker Template):**
+   * Runs `alpine:3.19` and validates `{{inputs.parameters.n_estimators}}` against positive integers (`*[!0-9]*`).
+   * Exits `1` on invalid input; otherwise simulates model training and outputs `model-n<N>`.
+3. **`pick-best` (Reducer Template):**
+   * Runs `alpine:3.19` and outputs the selected model (`[pick_best] selected: model-n100`).
+
+---
+
+## Complete WorkflowTemplate (`/root/code/argo/train-parallel-variants.yaml`)
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: train-parallel-variants
+  namespace: argo
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+      - name: estimators_list
+        value: '["10","50","100"]'
+  templates:
+    - name: main
+      steps:
+        - - name: train
+            template: train-variant
+            arguments:
+              parameters:
+                - name: n_estimators
+                  value: "{{item}}"
+            withParam: "{{workflow.parameters.estimators_list}}"
+        - - name: pick-best
+            template: pick-best
+    - name: train-variant
+      inputs:
+        parameters:
+          - name: n_estimators
+      script:
+        image: alpine:3.19
+        command: [sh]
+        source: |
+          N='{{inputs.parameters.n_estimators}}'
+          case "$N" in
+            ''|*[!0-9]*)
+              echo "[train] ERROR: n_estimators must be a positive integer, got: $N"
+              exit 1
+              ;;
+          esac
+          echo "[train] fitting with n_estimators=$N"
+          sleep 2
+          echo "model-n$N"
+    - name: pick-best
+      container:
+        image: alpine:3.19
+        command: [sh, -c]
+        args: ["echo '[pick_best] selected: model-n100'"]
+Deployment & Execution
+1. Apply the WorkflowTemplate
+Bash
+kubectl apply -f /root/code/argo/train-parallel-variants.yaml
+2. Run 1 — Failure Mode Demonstration (1 Invalid Entry)
+Submitting ["10","50","bad"] spawns 3 parallel pods: "10" and "50" succeed (2/3), "bad" exits 1, pick-best is skipped, and the workflow finishes Failed.
+
+Bash
+kubectl create -f - << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: train-parallel-variants-fail-
+  namespace: argo
+spec:
+  workflowTemplateRef:
+    name: train-parallel-variants
+  arguments:
+    parameters:
+      - name: estimators_list
+        value: '["10","50","bad"]'
+EOF
+3. Run 2 — Full Sweep Success (All Valid Positive Integers)
+Submitting ["10","50","100"] spawns 3 parallel pods that all succeed, triggering pick-best (4/4 total nodes) and finishing Succeeded.
+
+Bash
+kubectl create -f - << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: train-parallel-variants-ok-
+  namespace: argo
+spec:
+  workflowTemplateRef:
+    name: train-parallel-variants
+  arguments:
+    parameters:
+      - name: estimators_list
+        value: '["10","50","100"]'
+EOF
+Verification Results
+Bash
+kubectl get workflows -n argo
+Workflow Name	Namespace	Progress	Final Status	Behavior Verified
+train-parallel-variants-fail-*	argo	2/3	Failed	2 valid train-variant branches succeeded; 1 invalid branch failed; pick-best blocked
+train-parallel-variants-ok-*	argo	4/4	Succeeded	All 3 train-variant branches succeeded + pick-best reducer succeeded
+
+### How to Save It Directly to `/root/code/README.md`
+If you also want to overwrite `/root/code/README.md` in your lab workspace so the VS Code preview tab updates automatically, run:
+
+```bash
+cat << 'EOF' > /root/code/README.md
+# Parallel Model Training with Argo Workflows (`withParam` Fan-Out & Fan-In)
+
+## Overview
+This project implements a parallel model training pipeline for **xFusionCorp Industries** using an Argo `WorkflowTemplate` (`train-parallel-variants`) in the `argo` namespace.
+
+It demonstrates Argo's **fan-out / fan-in** pattern:
+1. **Fan-Out (`withParam`):** Dynamically spawns one parallel `train-variant` Pod per item in the JSON parameter list `estimators_list`.
+2. **Isolation & Failure Handling:** Each branch validates that `n_estimators` is a positive integer. If an invalid input is passed, that specific branch fails (`exit 1`) without halting sibling branches, while preventing the downstream reducer from executing.
+3. **Fan-In (`pick-best`):** Runs sequentially as a second step group only after all parallel `train-variant` branches succeed.
+
+---
+
+## Architecture & Execution Flow
+
+1. **`main` (Entrypoint Steps Template):**
+   * **Step 1 (`train`):** Uses `withParam: "{{workflow.parameters.estimators_list}}"` to fan out across each array element and passes `"{{item}}"` as `n_estimators` to `train-variant`.
+   * **Step 2 (`pick-best`):** Runs as a sequential second step group (`- - name: pick-best`) once every parallel `train` branch succeeds.
+2. **`train-variant` (Worker Template):**
+   * Runs `alpine:3.19` and validates `{{inputs.parameters.n_estimators}}` against positive integers (`*[!0-9]*`).
+   * Exits `1` on invalid input; otherwise simulates model training and outputs `model-n<N>`.
+3. **`pick-best` (Reducer Template):**
+   * Runs `alpine:3.19` and outputs the selected model (`[pick_best] selected: model-n100`).
+
+---
+
+## Complete WorkflowTemplate (`/root/code/argo/train-parallel-variants.yaml`)
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: train-parallel-variants
+  namespace: argo
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+      - name: estimators_list
+        value: '["10","50","100"]'
+  templates:
+    - name: main
+      steps:
+        - - name: train
+            template: train-variant
+            arguments:
+              parameters:
+                - name: n_estimators
+                  value: "{{item}}"
+            withParam: "{{workflow.parameters.estimators_list}}"
+        - - name: pick-best
+            template: pick-best
+    - name: train-variant
+      inputs:
+        parameters:
+          - name: n_estimators
+      script:
+        image: alpine:3.19
+        command: [sh]
+        source: |
+          N='{{inputs.parameters.n_estimators}}'
+          case "$N" in
+            ''|*[!0-9]*)
+              echo "[train] ERROR: n_estimators must be a positive integer, got: $N"
+              exit 1
+              ;;
+          esac
+          echo "[train] fitting with n_estimators=$N"
+          sleep 2
+          echo "model-n$N"
+    - name: pick-best
+      container:
+        image: alpine:3.19
+        command: [sh, -c]
+        args: ["echo '[pick_best] selected: model-n100'"]
+Deployment & Execution
+1. Apply the WorkflowTemplate
+Bash
+kubectl apply -f /root/code/argo/train-parallel-variants.yaml
+2. Run 1 — Failure Mode Demonstration (1 Invalid Entry)
+Submitting ["10","50","bad"] spawns 3 parallel pods: "10" and "50" succeed (2/3), "bad" exits 1, pick-best is skipped, and the workflow finishes Failed.
+
+Bash
+kubectl create -f - << 'WF_EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: train-parallel-variants-fail-
+  namespace: argo
+spec:
+  workflowTemplateRef:
+    name: train-parallel-variants
+  arguments:
+    parameters:
+      - name: estimators_list
+        value: '["10","50","bad"]'
+WF_EOF
+3. Run 2 — Full Sweep Success (All Valid Positive Integers)
+Submitting ["10","50","100"] spawns 3 parallel pods that all succeed, triggering pick-best (4/4 total nodes) and finishing Succeeded.
+
+Bash
+kubectl create -f - << 'WF_EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: train-parallel-variants-ok-
+  namespace: argo
+spec:
+  workflowTemplateRef:
+    name: train-parallel-variants
+  arguments:
+    parameters:
+      - name: estimators_list
+        value: '["10","50","100"]'
+WF_EOF
+Verification Results
+Bash
+kubectl get workflows -n argo
+Workflow Name	Namespace	Progress	Final Status	Behavior Verified
+train-parallel-variants-fail-*	argo	2/3	Failed	2 valid train-variant branches succeeded; 1 invalid branch failed; pick-best blocked
+train-parallel-variants-ok-*	argo	4/4	Succeeded	All 3 train-variant branches succeeded + pick-best reducer succeeded
+EOF
