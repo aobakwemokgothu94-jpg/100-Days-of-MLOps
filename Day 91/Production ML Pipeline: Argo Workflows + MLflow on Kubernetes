@@ -1,0 +1,195 @@
+# Production ML Orchestration: Debugging & Stabilizing the `fraud-detector` Pipeline (Argo Workflows + MLflow)
+
+End-to-end production release remediation for the **xFusionCorp Industries** ML platform team's `fraud-detector` training and scheduled retraining pipeline running on Kubernetes with **Argo Workflows** and **MLflow**.
+
+---
+
+## Architecture & Pipeline Preview
+
+```mermaid
+flowchart LR
+    CW["CronWorkflow<br/>fraud-retraining<br/>(* * * * * UTC)"] -->|Spawns every minute| WF["Workflow<br/>fraud-training-pipeline"]
+    WF --> T1["Step 1: train<br/>(python:3.11-slim)<br/>Train DummyClassifier & log artifact"]
+    T1 -->|Output param:<br/>steps.train.outputs.parameters.run_id| T2["Step 2: register<br/>(python:3.11-slim)<br/>Register model in MLflow"]
+    T1 -->|Log metrics & model| MLF["MLflow Tracking & Registry<br/>[http://mlflow.mlflow.svc.cluster.local:5000](http://mlflow.mlflow.svc.cluster.local:5000)"]
+    T2 -->|Register version| MLF
+Surface & Component Overview
+Component / Surface	Resource / Endpoint	Namespace / Port	Role
+WorkflowTemplate	fraud-training-pipeline	argo	Defines the 2-step train -> register ML pipeline
+CronWorkflow	fraud-retraining	argo	Triggers fraud-training-pipeline on a * * * * * (Etc/UTC) schedule
+MLflow Service	mlflow.mlflow.svc.cluster.local	mlflow (5000/TCP)	Tracks experiment metrics/artifacts and hosts the fraud-detector Model Registry
+Argo Workflows UI	Exposed Web UI	Port 5000	Visual DAG inspection, template/cron editing, and run logs
+MLflow UI	Exposed Web UI	Port 5001	Experiment runs and fraud-detector Registered Models verification
+Root-Cause Analysis: Three Cross-Boundary Wiring Bugs
+Three independent configuration defects broke the pipeline progressively across submission, runtime execution, and scheduled orchestration:
+
+#	Resource	Broken Configuration	Fixed Configuration	Symptom / Failure Mode
+1	WorkflowTemplate/fraud-training-pipeline (main -> register step)	value: '{{steps.train.outputs.parameters.runid}}'	value: '{{steps.train.outputs.parameters.run_id}}'	Workflow rejected/failed parameter resolution because train exports run_id (with underscore).
+2	WorkflowTemplate/fraud-training-pipeline (train & register env)	MLFLOW_TRACKING_URI: http://mlflow.default.svc.cluster.local:5000	MLFLOW_TRACKING_URI: http://mlflow.mlflow.svc.cluster.local:5000	Runtime DNS/connection failure because the MLflow service resides in the mlflow namespace, not default.
+3	CronWorkflow/fraud-retraining (workflowTemplateRef.name)	name: training-pipeline	name: fraud-training-pipeline	SpecError in controller logs (WorkflowTemplate Informer cannot find WorkflowTemplate of name "training-pipeline"), preventing child workflows from spawning.
+Corrected Kubernetes Manifests
+1. WorkflowTemplate: fraud-training-pipeline
+YAML
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: fraud-training-pipeline
+  namespace: argo
+spec:
+  entrypoint: main
+  templates:
+    - name: main
+      steps:
+        - - name: train
+            template: train
+        - - name: register
+            template: register
+            arguments:
+              parameters:
+                - name: run_id
+                  value: '{{steps.train.outputs.parameters.run_id}}'
+    - name: train
+      outputs:
+        parameters:
+          - name: run_id
+            valueFrom:
+              path: /tmp/run_id
+      script:
+        command:
+          - python
+        env:
+          - name: MLFLOW_TRACKING_URI
+            value: [http://mlflow.mlflow.svc.cluster.local:5000](http://mlflow.mlflow.svc.cluster.local:5000)
+        image: python:3.11-slim
+        source: |
+          import os, subprocess, sys
+          subprocess.check_call([sys.executable, "-m", "pip", "install",
+              "--quiet", "mlflow==2.20.0", "sqlalchemy<2.1", "scikit-learn"])
+          import mlflow, mlflow.sklearn
+          from sklearn.dummy import DummyClassifier
+          import numpy as np
+
+          mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+          mlflow.set_experiment("fraud-detector")
+
+          X = np.zeros((20, 4)); y = [0, 1] * 10
+          model = DummyClassifier(strategy="most_frequent").fit(X, y)
+
+          with mlflow.start_run() as run:
+              mlflow.log_metric("f1_score", 0.82)
+              mlflow.sklearn.log_model(model, artifact_path="model")
+              with open("/tmp/run_id", "w") as f:
+                  f.write(run.info.run_id)
+              print(f"[train] run_id={run.info.run_id}")
+    - name: register
+      inputs:
+        parameters:
+          - name: run_id
+      script:
+        command:
+          - python
+        env:
+          - name: MLFLOW_TRACKING_URI
+            value: [http://mlflow.mlflow.svc.cluster.local:5000](http://mlflow.mlflow.svc.cluster.local:5000)
+        image: python:3.11-slim
+        source: |
+          import os, subprocess, sys
+          subprocess.check_call([sys.executable, "-m", "pip", "install",
+              "--quiet", "mlflow==2.20.0", "sqlalchemy<2.1"])
+          import mlflow
+          mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+          run_id = "{{inputs.parameters.run_id}}"
+          if not run_id or run_id == "None":
+              raise SystemExit(
+                  "register received an empty run_id. "
+                  "Check the parameter reference on the register step."
+              )
+          result = mlflow.register_model(
+              f"runs:/{run_id}/model", "fraud-detector",
+          )
+          print(f"[register] {result.name} v{result.version}")
+2. CronWorkflow: fraud-retraining
+YAML
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: fraud-retraining
+  namespace: argo
+spec:
+  concurrencyPolicy: Forbid
+  schedules:
+    - '* * * * *'
+  timezone: Etc/UTC
+  workflowSpec:
+    workflowTemplateRef:
+      name: fraud-training-pipeline
+Execution & Verification Commands
+1. Discover Resources & MLflow Service Endpoint
+Bash
+kubectl get workflowtemplates,cronworkflows -A
+kubectl get svc -A | grep mlflow
+2. Patch CronWorkflow & Apply Fixed WorkflowTemplate
+Bash
+kubectl patch cronworkflow fraud-retraining -n argo --type='json' -p='[
+  {"op":"replace","path":"/spec/workflowSpec/workflowTemplateRef/name","value":"fraud-training-pipeline"}
+]'
+
+kubectl apply -f fraud-training-pipeline.yaml
+3. Submit Manual Pipeline Run & Watch Execution
+Bash
+argo submit --from workflowtemplate/fraud-training-pipeline -n argo --watch
+Terminal Output Preview:
+
+Plaintext
+Name:                fraud-training-pipeline-wwn45
+Namespace:           argo
+ServiceAccount:      unset
+Status:              Succeeded
+Conditions:          
+ PodRunning          False
+ Completed           True
+Duration:            1 minute 38 seconds
+Progress:            2/2
+
+STEP                              TEMPLATE  PODNAME                                            DURATION  MESSAGE
+ ✔ fraud-training-pipeline-wwn45  main                                                                     
+ ├───✔ train                      train     fraud-training-pipeline-wwn45-train-3965068201     46s         
+ └───✔ register                   register  fraud-training-pipeline-wwn45-register-2198225607  32s         
+4. Verify Registered Model in MLflow API
+Bash
+kubectl run mlflow-check --rm -i --restart=Never -n mlflow --image=curlimages/curl:latest -- \
+  curl -sf "[http://mlflow.mlflow.svc.cluster.local:5000/api/2.0/mlflow/registered-models/get?name=fraud-detector](http://mlflow.mlflow.svc.cluster.local:5000/api/2.0/mlflow/registered-models/get?name=fraud-detector)"
+API Response Preview:
+
+JSON
+{
+  "registered_model": {
+    "name": "fraud-detector",
+    "latest_versions": [
+      {
+        "name": "fraud-detector",
+        "version": "1",
+        "current_stage": "None",
+        "source": "/tmp/artifacts/1/848e08600f0941f89c4f330822159475/artifacts/model",
+        "run_id": "848e08600f0941f89c4f330822159475",
+        "status": "READY"
+      }
+    ]
+  }
+}
+5. Trigger CronWorkflow Reconcile & Verify Child Workflows
+Bash
+kubectl annotate cronworkflow fraud-retraining -n argo reconcile="$(date +%s)" --overwrite
+kubectl get workflows -n argo -l workflows.argoproj.io/cron-workflow=fraud-retraining -w
+Terminal Output Preview:
+
+Plaintext
+NAME                          STATUS      AGE   MESSAGE
+fraud-retraining-1796798340   Succeeded   89s   
+fraud-retraining-1796798460   Running     10s   
+End-State Checklist
+[x] fraud-training-pipeline manual submission (fraud-training-pipeline-wwn45) completed with Succeeded (train and register both green).
+
+[x] GET /api/2.0/mlflow/registered-models/get?name=fraud-detector returns fraud-detector version 1 with status READY.
+
+[x] fraud-retraining CronWorkflow spawns child workflows labeled workflows.argoproj.io/cron-workflow=fraud-retraining that complete with Succeeded.
