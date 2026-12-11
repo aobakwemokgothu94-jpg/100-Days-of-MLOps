@@ -1,0 +1,83 @@
+# Troubleshooting Kubernetes HorizontalPodAutoscaler (HPA) — `fraud-server`
+
+## Overview
+The xFusionCorp Industries ML platform team configured a `HorizontalPodAutoscaler` (`fraud-server-hpa`) to autoscale the `fraud-server` Deployment (`nginx:alpine`) based on CPU utilization. However, `kubectl get hpa` reported `TARGETS` as `<unknown>/70%`, preventing the autoscaler from reading metrics or scaling replicas.
+
+## Environment
+- **Cluster:** Pre-provisioned `kind` Kubernetes cluster
+- **Metrics Pipeline:** `metrics-server` (patched for `kind` kubelet)
+- **Workload:** `Deployment/fraud-server` (configured with CPU requests and limits)
+- **HPA Manifest:** `/root/code/k8s/hpa.yaml`
+
+## Root Cause
+Inspecting the HPA resource (`kubectl describe hpa fraud-server-hpa`) revealed a `FailedGetScale` warning:
+
+```text
+Warning  FailedGetScale  horizontal-pod-autoscaler  deployments/scale.apps "fraud-serving" not found
+In /root/code/k8s/hpa.yaml, spec.scaleTargetRef.name pointed to a non-existent Deployment (fraud-serving) instead of the active Deployment (fraud-server).
+
+Resolution
+Updated spec.scaleTargetRef.name in /root/code/k8s/hpa.yaml from fraud-serving to fraud-server:
+
+Bash
+sed -i 's/fraud-serving/fraud-server/g' /root/code/k8s/hpa.yaml
+Applied the corrected manifest:
+
+Bash
+kubectl apply -f /root/code/k8s/hpa.yaml
+Final HPA Manifest (/root/code/k8s/hpa.yaml)
+YAML
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fraud-server-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fraud-server
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+Verification
+Confirmed that fraud-server-hpa resolves Deployment/fraud-server, populates CPU utilization metrics, and maintains 2 active replicas:
+
+Bash
+kubectl get hpa fraud-server-hpa
+Plaintext
+NAME               REFERENCE                 TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+fraud-server-hpa   Deployment/fraud-server   cpu: 0%/70%   2         10        2          3m15s
+Key Takeaway
+An HPA relies on a valid scaleTargetRef to fetch pod metrics and scale replicas. Adding kubectl apply --dry-run=server to CI/CD pipelines validates target references against live cluster resources and prevents silent misconfigurations after workload renames.
+
+
+---
+
+### 2. Rendered Preview
+
+## Troubleshooting Kubernetes HorizontalPodAutoscaler (HPA) — `fraud-server`
+
+**Overview**
+The xFusionCorp Industries ML platform team configured a `HorizontalPodAutoscaler` (`fraud-server-hpa`) to autoscale the `fraud-server` Deployment (`nginx:alpine`) based on CPU utilization. However, `kubectl get hpa` reported `TARGETS` as `<unknown>/70%`, preventing the autoscaler from reading metrics or scaling replicas.
+
+| Component | Details |
+| :--- | :--- |
+| **Cluster** | Pre-provisioned `kind` Kubernetes cluster |
+| **Metrics Pipeline** | `metrics-server` (patched for `kind` kubelet) |
+| **Target Workload** | `Deployment/fraud-server` (with CPU requests & limits) |
+| **Manifest Path** | `/root/code/k8s/hpa.yaml` |
+
+**Root Cause & Fix**
+- **Error:** `FailedGetScale` — `deployments/scale.apps "fraud-serving" not found`
+- **Fix:** Changed `spec.scaleTargetRef.name` from `fraud-serving` to `fraud-server` and re-applied `/root/code/k8s/hpa.yaml`.
+
+**Verified State**
+```text
+NAME               REFERENCE                 TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+fraud-server-hpa   Deployment/fraud-server   cpu
