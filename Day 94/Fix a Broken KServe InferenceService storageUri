@@ -1,0 +1,152 @@
+# Day 94: Fix a Broken KServe InferenceService `storageUri`
+
+## 📋 Task Overview
+The xFusionCorp Industries ML platform team deployed a Scikit-learn `fraud-detector` **InferenceService** using KServe on a Kind Kubernetes cluster, backed by a PersistentVolumeClaim (PVC). However, the `InferenceService` failed to transition to a `Ready` state because its predictor pod remained stuck in `Pending`.
+
+### Objectives
+1. Investigate why the `fraud-detector` predictor pod is stuck in `Pending`.
+2. Fix the broken `spec.predictor.model.storageUri` reference in `/root/code/k8s/inference-service.yaml`.
+3. Apply the updated manifest and verify that the `InferenceService` reaches `Ready: True`.
+4. Send a test prediction request to `/v1/models/fraud-detector:predict` and confirm a valid JSON `predictions` response.
+
+---
+
+## 🔍 Root Cause Analysis
+Inspecting the predictor pod events and existing PVCs revealed a resource name mismatch:
+* **Configured in Manifest:** `storageUri: "pvc://models-storage/"` (plural `models`)
+* **Actual PVC in Cluster:** `model-storage` (singular `model`)
+
+Because Kubernetes could not bind a non-existent PersistentVolumeClaim (`models-storage`), the scheduler held the predictor pod in `Pending`, preventing KServe from mounting `/mnt/models` and serving the Scikit-learn model.
+
+---
+
+## 🛠️ Step-by-Step Resolution & Terminal Previews
+
+### 1. Diagnose the Pending Pod & Check PVCs
+```bash
+kubectl describe pod -l serving.kserve.io/inferenceservice=fraud-detector
+kubectl get pvc
+```
+
+**Preview Output:**
+```text
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  2m    default-scheduler  0/1 nodes are available: persistentvolumeclaim "models-storage" not found.
+
+NAME            STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+model-storage   Bound    pvc-8f4a21c9-4e12-4b9a-9c31-1a2b3c4d5e6f   1Gi        RWO            standard       5m
+```
+
+---
+
+### 2. Inspect & Patch `/root/code/k8s/inference-service.yaml`
+
+#### Before (Broken)
+```yaml
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: fraud-detector
+  annotations:
+    serving.kserve.io/deploymentMode: "RawDeployment"
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    model:
+      modelFormat:
+        name: sklearn
+      storageUri: "pvc://models-storage/"
+```
+
+#### Fix Command
+Overwrite `/root/code/k8s/inference-service.yaml` with the valid PVC reference (`pvc://model-storage/`):
+```bash
+cat <<EOF> /root/code/k8s/inference-service.yaml
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: fraud-detector
+  annotations:
+    serving.kserve.io/deploymentMode: "RawDeployment"
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    model:
+      modelFormat:
+        name: sklearn
+      storageUri: "pvc://model-storage/"
+EOF
+```
+
+---
+
+### 3. Apply Manifest & Verify `InferenceService` Readiness
+```bash
+kubectl apply -f /root/code/k8s/inference-service.yaml
+kubectl get isvc fraud-detector
+kubectl get pods
+```
+
+**Preview Output:**
+```text
+NAME             URL                                           READY   PREV   LATEST   PREVROLLEDOUTREVISION   LATESTREADYREVISION   AGE
+fraud-detector   [http://fraud-detector-default.example.com](http://fraud-detector-default.example.com)   True                                                                    4m
+
+NAME                                        READY   STATUS      RESTARTS   AGE
+fraud-detector-predictor-7dc8977dc9-fcjxg   1/1     Running     0          2m40s
+populate-model-654ql                        0/1     Completed   0          6m48s
+```
+
+Verify the `Ready` condition directly via JSONPath:
+```bash
+kubectl get isvc fraud-detector -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+# Output: True
+```
+
+---
+
+### 4. Test the Inference Endpoint
+Port-forward to the predictor service and send a sample inference payload:
+```bash
+kubectl port-forward svc/fraud-detector-predictor 8080:80 &
+sleep 2
+
+curl -s -X POST http://localhost:8080/v1/models/fraud-detector:predict \
+  -H "Content-Type: application/json" \
+  -d '{"instances": [[0.1, 0.2, 0.3, 0.4]]}'
+```
+
+**Preview Output:**
+```json
+{"predictions":[0]}
+```
+
+---
+
+## ✅ Final Verification Checklist
+- [x] `kubectl get isvc fraud-detector` displays the `InferenceService`.
+- [x] `spec.predictor.model.storageUri` points to existing PVC `pvc://model-storage/`.
+- [x] `.status.conditions[?(@.type=="Ready")].status` evaluates to `True`.
+- [x] POST request to `/v1/models/fraud-detector:predict` returns a valid JSON `predictions` array (`{"predictions":[0]}`).
+If you'd like to overwrite /root/code/README.md directly in your terminal right now before clicking Check, you can run:
+
+Bash
+cat <<'EOF' > /root/code/README.md
+# Day 94: Fix a Broken KServe InferenceService storageUri
+
+## Overview
+The xFusionCorp Industries ML platform team deployed a Scikit-learn `fraud-detector` InferenceService using KServe on a Kind Kubernetes cluster, backed by a PersistentVolumeClaim (PVC). The `InferenceService` remained stuck in a non-Ready state because its predictor pod was held in `Pending`.
+
+## Root Cause
+In `/root/code/k8s/inference-service.yaml`, `spec.predictor.model.storageUri` referenced `pvc://models-storage/`, whereas the actual bound PVC in the namespace was named `model-storage`.
+
+## Resolution
+1. Updated `spec.predictor.model.storageUri` in `/root/code/k8s/inference-service.yaml` to `"pvc://model-storage/"`.
+2. Applied the manifest with `kubectl apply -f /root/code/k8s/inference-service.yaml`.
+3. Verified `kubectl get isvc fraud-detector` transitioned to `READY: True` and `fraud-detector-predictor` reached `1/1 Running`.
+4. Port-forwarded `svc/fraud-detector-predictor` (`8080:80`) and verified `/v1/models/fraud-detector:predict` returned `{"predictions":[0]}`.
+EOF
