@@ -1,0 +1,113 @@
+# Kubeflow Pipelines (KFP v2) Sequential DAG Compilation & Execution on Kind
+
+## Overview
+Completed a two-component Kubeflow Pipelines v2 DAG (`prep_data` → `train`) for the xFusionCorp Industries ML platform pilot running on a `kind` Kubernetes cluster. Wired explicit sequential execution ordering using `.after()`, compiled the pipeline into an Intermediate Representation (IR) YAML artifact via the KFP SDK, registered `fraud-training` with the KFP API server on port `5000`, and executed a verified run under the `Default` experiment through to `SUCCEEDED`.
+
+---
+
+## Architecture & Pipeline Specifications
+
+| Component / Artifact | Identifier / Path | Details |
+| :--- | :--- | :--- |
+| **Pipeline Source** | `/root/code/kfp/pipeline.py` | Python KFP v2 `@dsl.pipeline` (`fraud-training`) orchestrating two `@dsl.component` pods (`python:3.11-slim`) |
+| **Step 1: Data Prep** | `prep_data()` | Synthesizes 100 rows of synthetic training data |
+| **Step 2: Model Training** | `train()` | Chained via `train_task.after(prep)` to enforce sequential pod execution |
+| **Compiled IR Artifact** | `/root/code/kfp/pipeline.yaml` | Generated via `kfp.compiler.Compiler().compile(...)` |
+| **KFP Pipeline ID** | `a95de55c-dbb0-4e0a-ac21-2c48d5e7ce30` | Registered as `fraud-training` (version `v2-dag-complete`: `e6b6930f-b7cd-48a0-974f-e80962e32537`) |
+| **Verified Run ID** | `abcb5433-3782-4dc1-b78e-dcfcfe1dfc11` | Executed in the `Default` experiment (`State: SUCCEEDED`) |
+
+---
+
+## Project Structure
+
+```text
+/root/code/kfp
+├── pipeline.py      # KFP v2 component definitions and sequential DAG wiring
+├── pipeline.yaml    # Compiled Kubeflow Pipelines v2 IR specification
+└── README.md        # Lab documentation and verification logs
+Pipeline Implementation (/root/code/kfp/pipeline.py)
+Python
+"""Two-component Kubeflow Pipelines v2 source.
+
+Structure: ``prep_data`` → ``train``. Each component runs as its own
+pod on the kind cluster managed by Kubeflow Pipelines. The pipeline
+function below is unfinished -- it wires only the first component.
+Complete the DAG, then compile this file to ``pipeline.yaml``
+(``python3 pipeline.py``) and upload that artefact through the KFP UI.
+"""
+from kfp import compiler, dsl
+
+PIPELINE_NAME = "fraud-training"
+
+
+@dsl.component(base_image="python:3.11-slim")
+def prep_data():
+    print("[prep_data] synthesising training data: synthetic-rows=100")
+
+
+@dsl.component(base_image="python:3.11-slim")
+def train():
+    print("[train] training on synthetic data -> model artefact ready")
+
+
+@dsl.pipeline(
+    name=PIPELINE_NAME,
+    description="Synthetic two-step training pipeline for the KFP lab.",
+)
+def fraud_training_pipeline():
+    prep = prep_data()
+    train_task = train()
+    train_task.after(prep)
+
+
+if __name__ == "__main__":
+    compiler.Compiler().compile(
+        pipeline_func=fraud_training_pipeline,
+        package_path="pipeline.yaml",
+    )
+    print("Wrote pipeline.yaml -- upload this file via the KFP UI.")
+Execution & Verification Previews
+1. DAG Compilation, Version Upload & Run Execution
+Plaintext
+root@controlplane ~/code/kfp via 🐍 v3.12.3 ➜  python3 pipeline.py && python3 -c '
+import kfp, time
+client = kfp.Client(host="http://localhost:5000")
+pid = "a95de55c-dbb0-4e0a-ac21-2c48d5e7ce30"
+ver = client.upload_pipeline_version(
+    pipeline_package_path="pipeline.yaml",
+    pipeline_version_name="v2-dag-complete",
+    pipeline_id=pid
+)
+exp = client.get_experiment(experiment_name="Default")
+run = client.run_pipeline(
+    experiment_id=exp.experiment_id,
+    job_name="fraud-training-full-run",
+    pipeline_id=pid,
+    version_id=ver.pipeline_version_id
+)
+print("Run started:", run.run_id)
+while True:
+    info = client.get_run(run.run_id)
+    print("State:", info.state)
+    if info.state in ("SUCCEEDED", "FAILED", "ERROR"):
+        break
+    time.sleep(5)
+'
+Wrote pipeline.yaml -- upload this file via the KFP UI.
+Pipeline details: http://localhost:5000/#/pipelines/details/a95de55c-dbb0-4e0a-ac21-2c48d5e7ce30/version/e6b6930f-b7cd-48a0-974f-e80962e32537
+Run details: http://localhost:5000/#/runs/details/abcb5433-3782-4dc1-b78e-dcfcfe1dfc11
+Run started: abcb5433-3782-4dc1-b78e-dcfcfe1dfc11
+State: PENDING
+State: RUNNING
+State: RUNNING
+State: RUNNING
+State: RUNNING
+State: RUNNING
+State: RUNNING
+State: RUNNING
+State: RUNNING
+State: SUCCEEDED
+Key Takeaways & Troubleshooting Notes
+Explicit DAG Ordering: In Kubeflow Pipelines v2, independent @dsl.component tasks execute concurrently as separate Kubernetes pods unless an artifact dependency is passed or .after() explicitly defines a directed edge (train_task.after(prep)).
+
+SDK Upload & Execution: Because code-server restricts direct browser file downloads in this lab environment, kfp.Client(host="http://localhost:5000") was used to upload the compiled pipeline.yaml, register version v2-dag-complete, and trigger the run under the Default experiment with both pipeline_id and version_id specified.
