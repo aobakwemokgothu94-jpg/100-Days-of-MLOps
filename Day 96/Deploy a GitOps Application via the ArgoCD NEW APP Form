@@ -1,0 +1,93 @@
+# Day 96: Deploy a GitOps Application via ArgoCD
+
+## Overview
+Configured and reconciled a declarative GitOps deployment on the `mlops` Kubernetes (`kind`) cluster using **ArgoCD v3.3.6**. By defining an `Application` custom resource (`guestbook`) tracking the canonical `argoproj/argocd-example-apps` repository with automated sync, pruning, and self-healing enabled, ArgoCD continuously reconciles the live cluster state against Git without manual intervention.
+
+---
+
+## Architecture & Configuration Parameters
+
+| Parameter | Value |
+| :--- | :--- |
+| **Application Name** | `guestbook` |
+| **ArgoCD Namespace** | `argocd` |
+| **Project** | `default` |
+| **Source Repository** | `https://github.com/argoproj/argocd-example-apps` |
+| **Target Revision** | `HEAD` |
+| **Repository Path** | `guestbook` |
+| **Destination Cluster** | `https://kubernetes.default.svc` |
+| **Destination Namespace** | `default` |
+| **Sync Policy** | `Automated` (`prune: true`, `selfHeal: true`) |
+
+---
+
+## Declarative Implementation
+
+Instead of clicking manually through the UI drawer, the `Application` manifest was applied directly to the `argocd` namespace via `kubectl`:
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: [https://github.com/argoproj/argocd-example-apps](https://github.com/argoproj/argocd-example-apps)
+    targetRevision: HEAD
+    path: guestbook
+  destination:
+    server: [https://kubernetes.default.svc](https://kubernetes.default.svc)
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+EOF
+Terminal Verification & Previews
+1. Application Creation & Reconciliation Watch
+Plaintext
+root@controlplane ~/code ✖ cat << 'EOF' | kubectl apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: [https://github.com/argoproj/argocd-example-apps](https://github.com/argoproj/argocd-example-apps)
+    targetRevision: HEAD
+    path: guestbook
+  destination:
+    server: [https://kubernetes.default.svc](https://kubernetes.default.svc)
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+EOF
+application.argoproj.io/guestbook created
+
+root@controlplane ~/code ➜  kubectl get application guestbook -n argocd -w
+NAME        SYNC STATUS   HEALTH STATUS
+guestbook   Synced        Healthy
+guestbook   Synced        Healthy
+^C
+2. Deployed Workload & Service Inspection
+Plaintext
+root@controlplane ~/code ✖ kubectl get pods,svc -n default
+NAME                                READY   STATUS    RESTARTS   AGE
+pod/guestbook-ui-85db984648-q9qnz   1/1     Running   0          3m4s
+
+NAME                   TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+service/guestbook-ui   ClusterIP   10.96.129.154   <none>        80/TCP    3m4s
+service/kubernetes     ClusterIP   10.96.0.1       <none>        443/TCP   7m31s
+Key Takeaways
+Git as Single Source of Truth: All Kubernetes manifests live in Git, eliminating ad-hoc kubectl apply drift across environments.
+
+Automated Drift Remediation (selfHeal: true): If a workload resource (such as guestbook-ui) is manually modified or deleted in the cluster, ArgoCD's controller loop detects the out-of-sync state and automatically restores the desired Git state.
+
+Garbage Collection (prune: true): Resources removed from the tracked Git path are automatically cleaned up in the target namespace during reconciliation.
