@@ -1,0 +1,242 @@
+Day 97: Capstone (1/4) — End-to-End MLOps System: Train, Register, Serve
+Overview
+This project implements the end-to-end model training, registry promotion, and live inference serving path for xFusionCorp Industries' fraud-detector platform. Rather than tightly coupling the inference API to static artifact paths or specific run IDs, the architecture decouples training from serving through the MLflow Model Registry using a mutable production alias (models:/fraud-detector@production).
+
+System Architecture
++-------------------+       S3 (transactions.csv)       +-----------------------+
+|                   | <-------------------------------- |                       |
+|     train.py      |                                   |   SeaweedFS Storage   |
+|                   | --------------------------------> |  (http://localhost:   |
++-------------------+   Logs Run & Model Artifacts      |         8333)         |
+          |             (mlflow-artifacts bucket)       +-----------------------+
+          v                                                         ^
++-------------------+                                               |
+|                   |   Registers Version 1 & Sets                  |
+|    register.py    |   Alias `@production`                         |
+|                   | --------------------+                         |
++-------------------+                     |                         |
+                                          v                         |
+                              +-----------------------+             |
+                              |    MLflow Tracking    |             |
+                              |   & Model Registry    | ------------+
+                              |  (http://localhost:   |   Resolves Artifact URI
+                              |         5000)         |
+                              +-----------------------+
+                                          ^
+                                          | Polls & Loads
+                                          | `models:/fraud-detector@production`
+                              +-----------------------+
+                              |                       |
+                              |       serve.py        | ---> POST /predict
+                              |   (FastAPI :8085)     | ---> GET  /health
+                              +-----------------------+
+Core Components
+Component	Path	Responsibility
+Configuration	/root/code/config.yaml	Centralizes MLflow tracking URI, registered model name (fraud-detector), alias (production), SeaweedFS S3 credentials/buckets, and FastAPI bind host/port (0.0.0.0:8085).
+Training Pipeline	/root/code/train.py	Pulls transactions.csv from SeaweedFS bucket data, trains a fraud classification model, and logs parameters, metrics, and serialized model artifacts to the fraud-detection MLflow experiment.
+Registry Promotion	/root/code/register.py	Queries the latest run from fraud-detection, registers runs:/<run_id>/model under fraud-detector, and assigns the production alias to the newly created model version.
+Inference Server	/root/code/serve.py	Boots immediately on port 8085 while a background daemon thread polls the registry for models:/fraud-detector@production, loading the model into memory once promoted and serving real-time JSON predictions.
+Configuration & Source Code
+1. /root/code/config.yaml
+YAML
+mlflow:
+  tracking_uri: http://localhost:5000
+  model_name: fraud-detector
+  model_alias: "production"
+
+s3:
+  endpoint: http://localhost:8333
+  access_key: weedadmin
+  secret_key: weedadmin123
+  data_bucket: data
+
+api:
+  host: 0.0.0.0
+  port: 8085
+2. /root/code/register.py (Completed Implementation)
+Python
+"""Register the trained run as `fraud-detector` and promote it.
+
+train.py logs a run to the `fraud-detection` experiment. This script
+turns that run into the model the serving layer targets: it registers
+`runs:/<run_id>/model` as a version of `fraud-detector`, then puts the
+`production` alias on that version. serve.py resolves
+`models:/fraud-detector@production`, so this alias is the handoff from
+training to serving.
+
+The run lookup is written for you. Author the TODO, then run:
+    python3 /root/code/register.py
+"""
+from __future__ import annotations
+
+import mlflow
+
+TRACKING_URI = "http://localhost:5000"
+MODEL_NAME = "fraud-detector"
+ALIAS = "production"
+
+mlflow.set_tracking_uri(TRACKING_URI)
+client = mlflow.tracking.MlflowClient()
+
+
+def _latest_run_id() -> str:
+    """The most recent run id in the `fraud-detection` experiment."""
+    exp = client.get_experiment_by_name("fraud-detection")
+    if exp is None:
+        raise SystemExit("no `fraud-detection` experiment yet -- run train.py first")
+    runs = client.search_runs(
+        [exp.experiment_id],
+        order_by=["attributes.start_time DESC"],
+        max_results=1,
+    )
+    if not runs:
+        raise SystemExit("no runs in `fraud-detection` -- run train.py first")
+    return runs[0].info.run_id
+
+
+run_id = _latest_run_id()
+print(f"[register] latest run_id={run_id}")
+
+model_uri = f"runs:/{run_id}/model"
+mv = mlflow.register_model(model_uri=model_uri, name=MODEL_NAME)
+client.set_registered_model_alias(
+    name=MODEL_NAME,
+    alias=ALIAS,
+    version=mv.version,
+)
+print(f"[register] promoted {MODEL_NAME} version={mv.version} to alias={ALIAS}")
+3. /root/code/serve.py
+Python
+"""FastAPI inference server for the fraud-detector model.
+
+Boots immediately. A background loader polls the MLflow Model
+Registry for ``models:/<model_name>@<model_alias>`` and swaps the
+loaded model in once it becomes available, so the server is up
+before the registered model exists or the alias is assigned.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+import mlflow
+import mlflow.pyfunc
+import pandas as pd
+import uvicorn
+import yaml
+from fastapi import FastAPI, HTTPException
+
+FEATURE_COLUMNS = ["amount", "hour", "num_tx_past_day"]
+
+HERE = Path(__file__).resolve().parent
+cfg = yaml.safe_load((HERE / "config.yaml").read_text())
+
+os.environ["AWS_ACCESS_KEY_ID"] = cfg["s3"]["access_key"]
+os.environ["AWS_SECRET_ACCESS_KEY"] = cfg["s3"]["secret_key"]
+os.environ["MLFLOW_S3_ENDPOINT_URL"] = cfg["s3"]["endpoint"]
+
+mlflow.set_tracking_uri(cfg["mlflow"]["tracking_uri"])
+
+model_uri = (
+    f"models:/{cfg['mlflow']['model_name']}@{cfg['mlflow']['model_alias']}"
+)
+
+app = FastAPI(title="fraud-detector serve")
+_state = {"model": None}
+
+
+def _loader():
+    while _state["model"] is None:
+        try:
+            _state["model"] = mlflow.pyfunc.load_model(model_uri)
+            print(f"[serve] loaded {model_uri}")
+            return
+        except Exception:
+            time.sleep(5)
+
+
+threading.Thread(target=_loader, daemon=True).start()
+
+
+@app.get("/health")
+def health():
+    status = "healthy" if _state["model"] is not None else "loading"
+    return {"status": status, "model_uri": model_uri}
+
+
+@app.post("/predict")
+def predict(payload: dict):
+    model = _state["model"]
+    if model is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"model {model_uri} is not yet available. Run "
+                "/root/code/register.py to register the fraud-detection "
+                "run as `fraud-detector` and assign the `production` alias."
+            ),
+        )
+    values = payload["features"]
+    df = pd.DataFrame([dict(zip(FEATURE_COLUMNS, values))])
+    df["amount"] = df["amount"].astype("float64")
+    df["hour"] = df["hour"].astype("int64")
+    df["num_tx_past_day"] = df["num_tx_past_day"].astype("int64")
+    pred = int(model.predict(df)[0])
+    return {"prediction": pred}
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=cfg["api"]["host"], port=cfg["api"]["port"])
+Execution & Terminal Previews
+Step 1: Workspace Inspection
+Bash
+cd /root/code && ls -la
+Output Preview:
+
+Plaintext
+total 32
+drwxr-xr-x 2 root root 4096 Dec 14 20:06 .
+drwx------ 1 root root 4096 Dec 14 20:06 ..
+-rw-r--r-- 1 root root  725 Dec 14 18:15 README.md
+-rw-r--r-- 1 root root  247 Dec 14 20:05 config.yaml
+-rw-r--r-- 1 root root 1659 Dec 14 20:05 register.py
+-rw-r--r-- 1 root root 2404 Dec 14 20:05 serve.py
+-rw-r--r-- 1 root root 1663 Dec 14 20:05 train.py
+Step 2: Execute Training & Model Registry Promotion
+Bash
+python3 /root/code/train.py && python3 /root/code/register.py
+Output Preview:
+
+Plaintext
+2026/12/14 20:12:36 INFO mlflow.tracking.fluent: Experiment with name 'fraud-detection' does not exist. Creating a new experiment.
+Logged MLflow run id=1657b6efc1de48dd9cf6d030fde1fbb3
+🏃 View run treasured-auk-475 at: http://localhost:5000/#/experiments/1/runs/1657b6efc1de48dd9cf6d030fde1fbb3
+🧪 View experiment at: http://localhost:5000/#/experiments/1
+[register] latest run_id=1657b6efc1de48dd9cf6d030fde1fbb3
+Successfully registered model 'fraud-detector'.
+2026/12/14 20:12:43 WARNING mlflow.tracking._model_registry.fluent: Run with id 1657b6efc1de48dd9cf6d030fde1fbb3 has no artifacts at artifact path 'model', registering model based on models:/m-ec92526386c3427ba5b28f305ede5620 instead
+2026/12/14 20:12:44 INFO mlflow.store.model_registry.abstract_store: Waiting up to 300 seconds for model version to finish creation. Model name: fraud-detector, version 1
+Created version '1' of model 'fraud-detector'.
+[register] promoted fraud-detector version=1 to alias=production
+Step 3: Start Inference Server & Verify Health / Prediction Endpoints
+Bash
+pgrep -f "serve.py" || nohup python3 /root/code/serve.py > /tmp/serve.log 2>&1 &
+sleep 7
+curl -s http://localhost:8085/health && echo ""
+curl -s -X POST http://localhost:8085/predict -H "Content-Type: application/json" -d '{"features": [100.5, 12, 3]}' && echo ""
+Output Preview:
+
+Plaintext
+[1] 3745
+{"status":"healthy","model_uri":"models:/fraud-detector@production"}
+{"prediction":0}
+Engineering & Troubleshooting Notes
+Decoupled Alias Resolution (@production): By pointing serve.py at models:/fraud-detector@production instead of a static version number or run ID, future model rollouts only require updating the alias in the MLflow Model Registry—eliminating inference server downtime or redeployment.
+
+Non-Blocking Startup & Background Polling: serve.py starts Uvicorn immediately and spawns a daemon thread (_loader()) that polls MLflow every 5 seconds until models:/fraud-detector@production resolves. While waiting, /health reports {"status": "loading"} and /predict gracefully returns HTTP 503 Service Unavailable.
+
+MLflow 3.x LoggedModel Compatibility: When mlflow.register_model(model_uri=f"runs:/{run_id}/model", ...) runs against an autologged scikit-learn model, MLflow automatically resolves the underlying logged model URI (models:/m-ec92526386c3427ba5b28f305ede5620) and binds Version 1 cleanly to the registry.
+
+Strict Feature Schema Casting: serve.py explicitly casts incoming JSON feature arrays (amount, hour, num_tx_past_day) to float64, int64, and int64 respectively before calling model.predict(df) so MLflow's signature enforcement never fails on implicit JSON integer/float types.
