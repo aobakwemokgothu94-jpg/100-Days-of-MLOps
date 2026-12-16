@@ -1,0 +1,156 @@
+# Automated Drift-Triggered Model Retraining & Promotion Pipeline (`fraud-detector`)
+
+## Overview
+Implemented a closed-loop, automated MLOps retraining and promotion pipeline for **xFusionCorp Industries'** production `fraud-detector` model. When live transaction data (`current.csv`) exhibits statistically significant feature distribution shift relative to the baseline training dataset (`reference.csv`), the orchestrator (`retrain_if_drift.py`) automatically triggers retraining on the combined dataset, registers the resulting artifact as a new model version in **MLflow Model Registry** (backed by SQLite metadata and **SeaweedFS S3** object storage), and promotes the `production` alias from `version 1` to `version 2` without manual UI intervention.
+
+---
+
+## Architecture & System Components
+
+| Component | Endpoint / Path | Role |
+| :--- | :--- | :--- |
+| **MLflow Tracking & Registry** | `http://localhost:5000` | Experiment tracking (`fraud-detection`) and model alias governance (`fraud-detector` `@production`) |
+| **SeaweedFS S3 / Filer** | `:8333` (S3) / `:8888` (Filer) | Object storage backend for logged MLflow model artifacts |
+| **Drift Report Static Server** | `http://localhost:8086` | Serves generated Evidently HTML visual drift reports (`/root/code/reports/`) |
+| **Reference & Live Data** | `/root/code/data/reference.csv`, `current.csv` | Baseline training distribution vs. shifted live transaction stream |
+| **Drift Detection Script** | `/root/code/drift.py` | Evaluates data drift via Evidently and outputs `drift.html` + `drift-summary.json` |
+| **Retraining Script** | `/root/code/retrain.py` | Trains a new classifier on combined data and logs a `retrain` run to MLflow |
+| **Pipeline Orchestrator** | `/root/code/retrain_if_drift.py` | End-to-end closed loop: `Detect -> Gate -> Retrain -> Register -> Promote` |
+
+---
+
+## Complete Implementation (`retrain_if_drift.py`)
+
+```python
+"""Drift-triggered retraining for fraud-detector.
+
+One command closes the loop: detect drift -> (only if drifted) retrain
+on the combined data -> register the new run as a `fraud-detector`
+version -> move the `production` alias to it. This is the "automated
+retraining" the lab is about -- no manual clicking in the MLflow UI.
+
+The plumbing to run the provided drift/retrain scripts and to find the
+new run id is written for you. Author the two TODOs.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import mlflow
+
+HERE = Path(__file__).resolve().parent
+TRACKING_URI = "http://localhost:5000"
+MODEL_NAME = "fraud-detector"
+ALIAS = "production"
+
+mlflow.set_tracking_uri(TRACKING_URI)
+client = mlflow.tracking.MlflowClient()
+
+
+def _run(script: str) -> None:
+    """Run one of the provided scripts (drift.py / retrain.py)."""
+    subprocess.check_call([sys.executable, str(HERE / script)])
+
+
+def _latest_retrain_run_id() -> str:
+    exp = client.get_experiment_by_name("fraud-detection")
+    runs = client.search_runs(
+        [exp.experiment_id],
+        filter_string="tags.mlflow.runName = 'retrain'",
+        order_by=["attributes.start_time DESC"],
+        max_results=1,
+    )
+    if not runs:
+        raise SystemExit("no `retrain` run found after retraining")
+    return runs[0].info.run_id
+
+
+# --- 1. Detect drift (writes reports/drift-summary.json + drift.html).
+_run("drift.py")
+summary = json.loads((HERE / "reports" / "drift-summary.json").read_text())
+drifted = bool(summary.get("dataset_drift"))
+print(f"[loop] dataset_drift={drifted}")
+
+# TODO 1: Gate retraining on drift. If the model has NOT drifted, print
+# that no retraining is needed and exit 0 -- do not retrain or promote.
+# (Only reach the steps below when drifted is True.)
+if not drifted:
+    print("[loop] no dataset drift detected -- no retraining needed")
+    sys.exit(0)
+
+
+# --- 2. Retrain on the combined data (logs a `retrain` run to MLflow).
+_run("retrain.py")
+run_id = _latest_retrain_run_id()
+print(f"[loop] retrained: run_id={run_id}")
+
+# TODO 2: Promote the retrained model automatically. Register
+# runs:/<run_id>/model as a new version of MODEL_NAME, then move the
+# ALIAS (`production`) onto that new version so the serving layer picks
+# it up -- use mlflow.register_model(...) and
+# client.set_registered_model_alias(...).
+mv = mlflow.register_model(model_uri=f"runs:/{run_id}/model", name=MODEL_NAME)
+client.set_registered_model_alias(
+    name=MODEL_NAME,
+    alias=ALIAS,
+    version=mv.version,
+)
+print(f"[loop] promoted: {MODEL_NAME} v{mv.version} -> alias '{ALIAS}'")
+Execution & Verification Previews
+1. Execute Automated Retraining Pipeline
+Bash
+python3 /root/code/retrain_if_drift.py
+Terminal Execution Preview:
+
+Plaintext
+root@controlplane ~/code via 🐍 v3.12.3 ➜  python3 /root/code/retrain_if_drift.py
+Drift report saved to /root/code/reports/drift.html
+Dataset drift: True. Drifted columns: 3.
+Drift detected. Run retrain.py to train a new model on the union of reference + current.
+[loop] dataset_drift=True
+2026/12/15 21:46:52 WARNING mlflow.utils.autologging_utils: MLflow autologging encountered a warning: "/usr/local/lib/python3.12/dist-packages/mlflow/types/utils.py:440: UserWarning: Hint: Inferred schema contains integer column(s). Integer columns in Python cannot represent missing values. If your input data contains missing values at inference time, it will be encoded as floats and will cause a schema enforcement error. The best way to avoid this problem is to infer the model schema based on a realistic data sample (training dataset) that includes missing values. Alternatively, you can declare integer columns as doubles (float64) whenever these columns may have missing values. See `Handling Integers With Missing Values [https://www.mlflow.org/docs/latest/models.html#handling-integers-with-missing-values](https://www.mlflow.org/docs/latest/models.html#handling-integers-with-missing-values)`_ for more details."
+2026/12/15 21:46:52 WARNING mlflow.sklearn: Saving scikit-learn models in the pickle or cloudpickle format requires exercising caution because these formats rely on Python's object serialization mechanism, which can execute arbitrary code during deserialization. The recommended safe alternative is the 'skops' format. For more information, see: [https://scikit-learn.org/stable/model_persistence.html](https://scikit-learn.org/stable/model_persistence.html)
+/usr/local/lib/python3.12/dist-packages/sklearn/metrics/_classification.py:3424: FutureWarning: `y_pred` was renamed to `y_proba` in version 1.9 and will be removed in 1.11. Use `y_proba` instead.
+  warnings.warn(
+Logged retrain run id=467ad492b09d48dba6a1b66cdd0eb583
+🏃 View run retrain at: http://localhost:5000/#/experiments/1/runs/467ad492b09d48dba6a1b66cdd0eb583
+🧪 View experiment at: http://localhost:5000/#/experiments/1
+[loop] retrained: run_id=467ad492b09d48dba6a1b66cdd0eb583
+Registered model 'fraud-detector' already exists. Creating a new version of this model...
+2026/12/15 21:46:57 WARNING mlflow.tracking._model_registry.fluent: Run with id 467ad492b09d48dba6a1b66cdd0eb583 has no artifacts at artifact path 'model', registering model based on models:/m-a1cb1a5d99424df8b088c7012145da65 instead
+2026/12/15 21:46:57 INFO mlflow.store.model_registry.abstract_store: Waiting up to 300 seconds for model version to finish creation. Model name: fraud-detector, version 2
+Created version '2' of model 'fraud-detector'.
+[loop] promoted: fraud-detector v2 -> alias 'production'
+2. Verify Drift Artifacts & Production Alias Promotion
+Bash
+ls -lh /root/code/reports/drift.html && \
+cat /root/code/reports/drift-summary.json && \
+python3 -c '
+import mlflow
+mlflow.set_tracking_uri("http://localhost:5000")
+c = mlflow.tracking.MlflowClient()
+mv = c.get_model_version_by_alias("fraud-detector", "production")
+print(f"Alias production -> version={mv.version}, run_id={mv.run_id}")
+'
+Verification Output Preview:
+
+Plaintext
+-rw-r--r-- 1 root root 3.6M Dec 15 21:46 /root/code/reports/drift.html
+{
+  "dataset_drift": true,
+  "number_of_drifted_columns": 3
+}
+Alias production -> version=2, run_id=467ad492b09d48dba6a1b66cdd0eb583
+Final State Checklist
+[x] /root/code/retrain_if_drift.py gates retraining on dataset_drift, registers the retrained model, and updates the production alias programmatically.
+
+[x] /root/code/reports/drift.html (3.6M) generated and served on :8086; drift-summary.json records "dataset_drift": true across 3 drifted columns.
+
+[x] MLflow experiment fraud-detection contains the retrain run (467ad492b09d48dba6a1b66cdd0eb583).
+
+[x] Registered model fraud-detector created Version 2 (m-a1cb1a5d99424df8b088c7012145da65) linked to the retrain run.
+
+[x] Model alias production on fraud-detector updated from version 1 to version 2.
