@@ -1,0 +1,69 @@
+# GitOps Deployment with ArgoCD & Gitea — `fraud-detector`
+
+This project implements a complete GitOps continuous delivery loop for the xFusionCorp Industries **fraud-detector** model server (an `nginx` stand-in) on Kubernetes using **ArgoCD** and an in-cluster **Gitea** repository.
+
+## Objective
+
+- Wire an ArgoCD `Application` manifest (`/root/code/application.yaml`) to track the `gitops-admin/mlops-deploy` Gitea repository.
+- Perform an initial sync to deploy `fraud-detector` (`nginx:1.25-alpine`) into the `default` namespace.
+- Execute a GitOps image rollout by bumping the container image tag in Gitea to `nginx:1.27-alpine`, refreshing ArgoCD, and syncing the updated state.
+- Verify the application is `Synced` and `Healthy`, running `nginx:1.27-alpine`, and serving HTTP `200` on `http://localhost:8085/`.
+
+---
+
+## Tech Stack
+
+- **Orchestration:** Kubernetes (`kind`)
+- **GitOps Controller:** ArgoCD
+- **Source of Truth (Git Server):** Gitea (`gitops-admin/mlops-deploy`)
+- **Workload:** `fraud-detector` Deployment (`nginx:1.25-alpine` → `nginx:1.27-alpine`) & NodePort Service (`30080` → host `:8085`)
+
+---
+
+## Implementation Steps
+
+### 1. Configure & Apply the ArgoCD `Application`
+
+Completed `/root/code/application.yaml` with the required `repoURL`, `path`, and destination `namespace`:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: fraud-detector
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: [http://gitea-http.gitea.svc.cluster.local:3000/gitops-admin/mlops-deploy.git](http://gitea-http.gitea.svc.cluster.local:3000/gitops-admin/mlops-deploy.git)
+    targetRevision: HEAD
+    path: manifests
+  destination:
+    server: [https://kubernetes.default.svc](https://kubernetes.default.svc)
+    namespace: default
+Applied to the argocd namespace:Bashkubectl apply -n argocd -f /root/code/application.yaml
+2. Initial Sync (nginx:1.25-alpine)Triggered the initial synchronization and waited for the rollout:Bashkubectl patch application fraud-detector -n argocd --type merge -p '{"operation":{"sync":{"revision":"HEAD"}}}'
+kubectl get application fraud-detector -n argocd
+kubectl rollout status deployment/fraud-detector -n default --timeout=120s
+3. Bump Image Tag in Gitea (nginx:1.27-alpine)Cloned the Gitea repository, updated manifests/deployment.yaml, committed, and pushed to main:Bashcd /tmp
+git clone http://gitops-admin:adminadmin@localhost:3000/gitops-admin/mlops-deploy.git
+cd mlops-deploy
+sed -i 's/nginx:1.25-alpine/nginx:1.27-alpine/g' manifests/deployment.yaml
+git add manifests/deployment.yaml
+git -c user.name="gitops-admin" -c user.email="gitops-admin@xfusioncorp.com" commit -m "Bump fraud-detector image to nginx:1.27-alpine"
+git push origin HEAD
+4. Refresh & Sync the Rollout in ArgoCDForced a hard refresh so ArgoCD detected commit 03465f7, then triggered the second sync:Bashkubectl annotate application fraud-detector -n argocd argocd.argoproj.io/refresh=hard --overwrite
+kubectl patch application fraud-detector -n argocd --type merge -p '{"operation":{"sync":{"revision":"HEAD"}}}'
+kubectl rollout status deployment/fraud-detector -n default --timeout=180s
+Verification & OutputBash# 1. Confirm ArgoCD Application is Synced + Healthy
+kubectl get application fraud-detector -n argocd -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+# Output: Synced Healthy
+
+# 2. Confirm running image is nginx:1.27-alpine
+kubectl get deployment fraud-detector -n default -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+# Output: nginx:1.27-alpine
+
+# 3. Confirm HTTP 200 on port 8085
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8085/
+# Output: 200
+PreviewsArgoCD Application SummaryFieldValueApplicationfraud-detectorProjectdefaultStatusHealthy / SyncedRepositoryhttp://gitea-http.gitea.svc.cluster.local:3000/gitops-admin/mlops-deploy.gitTarget RevisionHEADPathmanifestsDestinationin-cluster (default namespace)Created At12/17/2026 05:39:05Last Sync12/17/2026 05:41:57Gitea Activity (gitops-admin/mlops-deploy)03465f742d — Bump fraud-detector image to nginx:1.27-alpine (pushed to main)3da66379f7 — seed manifests/deployment.yamlca0a25a798 — seed manifests/service.yamlScreenshotsGitea Commit History: ![Gitea Activity](./screenshots/gitea-activity.png)ArgoCD Application Status (Synced / Healthy): ![ArgoCD Status](./screenshots/argocd-fraud-detector.png)Terminal Verification Output: ![Terminal Verification](./screenshots/terminal-verification.png)
