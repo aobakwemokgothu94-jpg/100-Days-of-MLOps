@@ -1,0 +1,186 @@
+# Day 100: Fraud-Detector Observability with Prometheus & Grafana
+
+End-to-end observability setup for the xFusionCorp Industries **fraud-detector** FastAPI service, marking the completion of the **100 Days of MLOps** challenge on KodeKloud Engineer. Prometheus scrapes live service metrics, and Grafana provides a single pane of glass with a multi-panel dashboard and an automated alert rule.
+
+## Pre-Staged Architecture
+
+| Component | Port / URL | Details |
+| :--- | :--- | :--- |
+| **FastAPI App** | `:8085/metrics` | Exposes `http_requests_total` (counter) and `http_request_duration_seconds` (histogram) |
+| **Prometheus** | `:9090` | Scrapes the app every `5s` under job `fraud-detector` |
+| **Grafana** | `:3000` | Credentials: `admin` / `admin`; connects to Prometheus at `http://prometheus:9090` |
+| **Compose Stack** | `/root/code/observability/` | Contains `app/`, `compose.yaml`, `prometheus.yml`, `scripts/` (unchanged) |
+
+---
+
+## Objectives Completed
+
+1. **Data Source:** Wired Grafana to Prometheus (`type: prometheus`, URL `http://prometheus:9090`).
+2. **Dashboard (`fraud-monitor`):** Authored a multi-panel dashboard tracking:
+   - **Request Rate:** `rate(http_requests_total{job="fraud-detector"}[1m])`
+   - **Request Latency (p95):** `histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job="fraud-detector"}[1m])) by (le))`
+3. **Alert Rule (`HighRequestRate`):** Provisioned under folder `fraud-alerts` (`fraud-detector-group`) evaluating:
+   - `sum(rate(http_requests_total{job="fraud-detector"}[1m])) > 100` for `1m`
+
+---
+
+## Implementation (Automated via Grafana HTTP API)
+
+```bash
+cat << 'EOF' > /tmp/setup_grafana.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+GRAFANA_URL="http://localhost:3000"
+AUTH="admin:admin"
+
+echo "=== 1. Waiting for Grafana API ==="
+until curl -sf -u "$AUTH" "$GRAFANA_URL/api/health" >/dev/null; do
+  sleep 2
+done
+echo "Grafana is ready."
+
+echo "=== 2. Adding Prometheus data source ==="
+curl -s -u "$AUTH" -X POST "$GRAFANA_URL/api/datasources" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Prometheus",
+    "type": "prometheus",
+    "url": "http://prometheus:9090",
+    "access": "proxy",
+    "isDefault": true
+  }'
+echo ""
+
+DS_UID=$(curl -s -u "$AUTH" "$GRAFANA_URL/api/datasources/name/Prometheus" \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['uid'])")
+echo "DS_UID=$DS_UID"
+
+echo "=== 3. Creating fraud-monitor dashboard ==="
+curl -s -u "$AUTH" -X POST "$GRAFANA_URL/api/dashboards/db" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"dashboard\": {
+      \"title\": \"fraud-monitor\",
+      \"panels\": [
+        {
+          \"id\": 1,
+          \"type\": \"timeseries\",
+          \"title\": \"Request Rate\",
+          \"gridPos\": {\"x\": 0, \"y\": 0, \"w\": 12, \"h\": 8},
+          \"datasource\": {\"type\": \"prometheus\", \"uid\": \"$DS_UID\"},
+          \"targets\": [
+            {
+              \"refId\": \"A\",
+              \"expr\": \"rate(http_requests_total{job=\\\"fraud-detector\\\"}[1m])\",
+              \"datasource\": {\"type\": \"prometheus\", \"uid\": \"$DS_UID\"}
+            }
+          ]
+        },
+        {
+          \"id\": 2,
+          \"type\": \"timeseries\",
+          \"title\": \"Request Latency (p95)\",
+          \"gridPos\": {\"x\": 12, \"y\": 0, \"w\": 12, \"h\": 8},
+          \"datasource\": {\"type\": \"prometheus\", \"uid\": \"$DS_UID\"},
+          \"targets\": [
+            {
+              \"refId\": \"A\",
+              \"expr\": \"histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job=\\\"fraud-detector\\\"}[1m])) by (le))\",
+              \"datasource\": {\"type\": \"prometheus\", \"uid\": \"$DS_UID\"}
+            }
+          ]
+        }
+      ],
+      \"schemaVersion\": 39
+    },
+    \"overwrite\": true
+  }"
+echo ""
+
+echo "=== 4. Creating alert folder & rule ==="
+FOLDER_UID=$(curl -s -u "$AUTH" -X POST "$GRAFANA_URL/api/folders" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "fraud-alerts"}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['uid'])")
+echo "FOLDER_UID=$FOLDER_UID"
+
+curl -s -u "$AUTH" -X POST "$GRAFANA_URL/api/v1/provisioning/alert-rules" \
+  -H "Content-Type: application/json" \
+  -H "X-Disable-Provenance: true" \
+  -d "{
+    \"folderUID\": \"$FOLDER_UID\",
+    \"ruleGroup\": \"fraud-detector-group\",
+    \"title\": \"HighRequestRate\",
+    \"condition\": \"C\",
+    \"data\": [
+      {
+        \"refId\": \"A\",
+        \"relativeTimeRange\": {\"from\": 600, \"to\": 0},
+        \"datasourceUid\": \"$DS_UID\",
+        \"model\": {
+          \"expr\": \"sum(rate(http_requests_total{job=\\\"fraud-detector\\\"}[1m]))\",
+          \"intervalMs\": 1000,
+          \"maxDataPoints\": 43200,
+          \"refId\": \"A\"
+        }
+      },
+      {
+        \"refId\": \"C\",
+        \"relativeTimeRange\": {\"from\": 0, \"to\": 0},
+        \"datasourceUid\": \"__expr__\",
+        \"model\": {
+          \"type\": \"threshold\",
+          \"expression\": \"A\",
+          \"conditions\": [
+            {
+              \"evaluator\": {\"params\": [100], \"type\": \"gt\"},
+              \"operator\": {\"type\": \"and\"},
+              \"query\": {\"params\": [\"C\"]},
+              \"reducer\": {\"params\": [], \"type\": \"last\"}
+            }
+          ],
+          \"refId\": \"C\"
+        }
+      }
+    ],
+    \"noDataState\": \"NoData\",
+    \"execErrState\": \"Error\",
+    \"for\": \"1m\",
+    \"annotations\": {\"summary\": \"High request rate on fraud-detector\"}
+  }"
+echo ""
+echo "=== DONE ==="
+EOF
+bash /tmp/setup_grafana.sh
+Verification Output
+Bash
+echo "--- Datasources ---"
+curl -s -u admin:admin http://localhost:3000/api/datasources | python3 -m json.tool | grep -E '"name"|"type"|"url"'
+echo "--- Dashboards ---"
+curl -s -u admin:admin http://localhost:3000/api/search?query=fraud-monitor | python3 -m json.tool | grep '"title"'
+echo "--- Alert Rules ---"
+curl -s -u admin:admin http://localhost:3000/api/v1/provisioning/alert-rules | python3 -m json.tool | grep '"title"'
+Plaintext
+--- Datasources ---
+        "name": "Prometheus",
+        "type": "prometheus",
+        "url": "http://prometheus:9090",
+--- Dashboards ---
+        "title": "fraud-monitor",
+--- Alert Rules ---
+        "title": "HighRequestRate",
+Resource Identifiers
+Prometheus Data Source UID: ag7m1u72zl3i8d
+
+Dashboard URL / UID: /d/af7mzk/fraud-monitor (af7mzk)
+
+Alert Folder UID: cg7m1u7d469z4d (fraud-alerts)
+
+Alert Rule UID: ag7m1u7i6gv7ka (HighRequestRate)
+
+Previews
+1. Prometheus Data Source Configured
+2. fraud-monitor Dashboard (Request Rate & p95 Latency)
+3. HighRequestRate Alert Rule
+4. Lab Verification & 100 Days of MLOps Completion
